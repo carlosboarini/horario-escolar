@@ -148,11 +148,42 @@ export interface ScheduleEvaluation {
   qualityScore: number;
 }
 
+export interface SolverBottleneck {
+  classId: string;
+  subjectId: string;
+  teacherId: string;
+  curriculumId: string;
+  failCount: number;
+}
+
+export interface SolverProgress {
+  phase: 'feasibility' | 'optimizing';
+  attempt: number;
+  bestUnplaced: number;
+  currentUnplaced: number;
+  elapsedMs: number;
+  maxTimeMs: number;
+  bottlenecks: SolverBottleneck[];
+}
+
+export interface GenerationOptions {
+  keepLocked?: boolean;
+  restarts?: number;
+  saIterations?: number;
+  seed?: number;
+  untilZeroUnplaced?: boolean;
+  maxTimeMs?: number;
+  maxAttempts?: number;
+}
+
 export interface GenerationResult {
   schedule: TimetableGrid;
   unplaced: UnplacedLesson[];
   evaluation: ScheduleEvaluation;
   elapsedMs: number;
+  attempts?: number;
+  stoppedEarly?: boolean;
+  bottlenecks?: SolverBottleneck[];
 }
 
 export interface ManualSwapCheck {

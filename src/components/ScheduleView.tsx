@@ -6,9 +6,11 @@ import {
   ChevronDown,
   ChevronUp,
   Grid3X3,
+  Loader2,
   Lock,
   LockOpen,
   RotateCcw,
+  Square,
   Users,
   X,
 } from 'lucide-react';
@@ -26,6 +28,8 @@ import type {
   GradeViewMode,
   ScheduleCell,
   ScheduleEvaluation,
+  SolverBottleneck,
+  SolverProgress,
   TimetableData,
   ValidationResult,
 } from '../types/timetable';
@@ -50,6 +54,15 @@ interface ScheduleViewProps {
   onSelectMasterDay: (day: number) => void;
   keepLocked: boolean;
   onChangeKeepLocked: (v: boolean) => void;
+  untilZeroUnplaced: boolean;
+  onChangeUntilZeroUnplaced: (v: boolean) => void;
+  maxSearchSeconds: number;
+  onChangeMaxSearchSeconds: (sec: number) => void;
+  solverProgress: SolverProgress | null;
+  onStopAndApply: () => void;
+  onCancelGenerate: () => void;
+  lastBottlenecks: SolverBottleneck[];
+  lastAttempts: number | null;
   undoCount: number;
   onUndo: () => void;
   onSwapCells: (classId: string, fromD: number, fromP: number, toD: number, toP: number) => void;
@@ -96,6 +109,15 @@ export function ScheduleView({
   onSelectMasterDay,
   keepLocked,
   onChangeKeepLocked,
+  untilZeroUnplaced,
+  onChangeUntilZeroUnplaced,
+  maxSearchSeconds,
+  onChangeMaxSearchSeconds,
+  solverProgress,
+  onStopAndApply,
+  onCancelGenerate,
+  lastBottlenecks,
+  lastAttempts,
   undoCount,
   onUndo,
   onSwapCells,
@@ -440,6 +462,68 @@ export function ScheduleView({
         </section>
       )}
 
+      {/* Live Solver Progress Banner */}
+      {solverProgress && (
+        <section className="solver-progress-banner" role="status" aria-live="polite">
+          <div className="solver-progress-top">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <Loader2 size={17} className="spin" color="var(--brand)" />
+              <strong>
+                {solverProgress.phase === 'optimizing'
+                  ? 'Fase 2: Otimizando janelas e geminadas...'
+                  : 'Fase 1: Buscando grade com 0 aulas não alocadas...'}
+              </strong>
+              <span className="pill pill-brand tabular">
+                Tentativa #{solverProgress.attempt}
+              </span>
+              <span
+                className={`pill tabular ${
+                  solverProgress.bestUnplaced === 0 ? 'pill-success' : 'pill-warning'
+                }`}
+              >
+                {solverProgress.bestUnplaced === 0
+                  ? '0 pendentes!'
+                  : `Menor pendente: ${solverProgress.bestUnplaced} aula(s)`}
+              </span>
+              <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                {(solverProgress.elapsedMs / 1000).toFixed(1)}s
+                {solverProgress.maxTimeMs > 0
+                  ? ` / ${Math.round(solverProgress.maxTimeMs / 1000)}s`
+                  : ''}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {solverProgress.phase === 'feasibility' && (
+                <button type="button" className="btn btn-sm" onClick={onStopAndApply}>
+                  <Square size={12} /> Parar e usar melhor
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-danger-ghost"
+                onClick={onCancelGenerate}
+              >
+                <X size={13} /> Cancelar
+              </button>
+            </div>
+          </div>
+
+          <div className="solver-progress-track">
+            {solverProgress.phase === 'feasibility' && solverProgress.maxTimeMs > 0 ? (
+              <div
+                className="solver-progress-fill"
+                style={{
+                  width: `${Math.min(100, (solverProgress.elapsedMs / solverProgress.maxTimeMs) * 100)}%`,
+                }}
+              />
+            ) : (
+              <div className="solver-progress-fill indeterminate" />
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Main Timetable Card */}
       <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div className="toolbar-row">
@@ -486,11 +570,49 @@ export function ScheduleView({
                 color: 'var(--text-secondary)',
                 cursor: 'pointer',
               }}
+              title="Continua tentando automaticamente com heurísticas avançadas até zerar as aulas não alocadas (ou até atingir o limite de tempo)."
+            >
+              <input
+                type="checkbox"
+                checked={untilZeroUnplaced}
+                onChange={(e) => onChangeUntilZeroUnplaced(e.target.checked)}
+                disabled={Boolean(solverProgress)}
+                style={{ accentColor: 'var(--brand)', cursor: 'pointer' }}
+              />
+              Buscar 0 não alocadas
+            </label>
+
+            {untilZeroUnplaced && (
+              <select
+                className="select select-compact"
+                aria-label="Limite de tempo da busca"
+                value={maxSearchSeconds}
+                disabled={Boolean(solverProgress)}
+                onChange={(e) => onChangeMaxSearchSeconds(Number(e.target.value))}
+                title="Tempo máximo tentando zerar aulas não alocadas"
+              >
+                <option value={15}>Limite: 15s</option>
+                <option value={30}>Limite: 30s</option>
+                <option value={60}>Limite: 60s</option>
+                <option value={0}>Sem limite</option>
+              </select>
+            )}
+
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12.5,
+                color: 'var(--text-secondary)',
+                cursor: 'pointer',
+              }}
             >
               <input
                 type="checkbox"
                 checked={keepLocked}
                 onChange={(e) => onChangeKeepLocked(e.target.checked)}
+                disabled={Boolean(solverProgress)}
                 style={{ accentColor: 'var(--brand)', cursor: 'pointer' }}
               />
               Manter aulas travadas
@@ -626,7 +748,8 @@ export function ScheduleView({
             </span>
             {lastGenMs !== null && (
               <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                Última geração: {lastGenMs} ms • Qualidade {evaluation.qualityScore}%
+                Última geração: {lastGenMs >= 1000 ? `${(lastGenMs / 1000).toFixed(1)} s` : `${lastGenMs} ms`}
+                {lastAttempts ? ` (${lastAttempts} tentativa${lastAttempts > 1 ? 's' : ''})` : ''} • Qualidade {evaluation.qualityScore}%
               </span>
             )}
           </div>
@@ -851,6 +974,59 @@ export function ScheduleView({
                 );
               })}
             </div>
+
+            {lastBottlenecks.length > 0 && (
+              <div
+                style={{
+                  marginTop: 10,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Principais gargalos detectados durante a busca (verifique disponibilidade, limite/dia ou aulas travadas):
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {lastBottlenecks.slice(0, 5).map((b, idx) => {
+                    const cls = data.classes.find((c) => c.id === b.classId);
+                    const subj = subjMap.get(b.subjectId);
+                    const teach = teachMap.get(b.teacherId);
+                    return (
+                      <div
+                        key={`${b.curriculumId}_${idx}`}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          fontSize: 12.5,
+                          color: 'var(--text-secondary)',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span>
+                          • <strong>{cls?.name ?? b.classId}</strong> — {subj?.name ?? b.subjectId} (
+                          {teach?.name ?? '?'}): travou em{' '}
+                          <strong className="tabular">{b.failCount}</strong> tentativa(s)
+                        </span>
+                        {teach && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onJumpToTeacherEdit(teach.id)}
+                          >
+                            Ver disponibilidade →
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -1,5 +1,6 @@
 import type {
   AvailabilityStatus,
+  GenerationOptions,
   GenerationResult,
   HardConflict,
   ManualSwapCheck,
@@ -10,6 +11,8 @@ import type {
   SchoolConfig,
   SegmentScheduleConfig,
   SegmentType,
+  SolverBottleneck,
+  SolverProgress,
   Teacher,
   TeacherGapDetail,
   TimetableData,
@@ -572,14 +575,30 @@ interface SolverState {
   dayCurrCount: Int8Array;
 }
 
-export function generateTimetable(
+export interface TimetableSolverSession {
+  runFeasibilityAttempt(): {
+    attempt: number;
+    currentUnplaced: number;
+    bestUnplaced: number;
+    done: boolean;
+  };
+  getProgress(phase?: 'feasibility' | 'optimizing'): SolverProgress;
+  finalize(stoppedEarly?: boolean): GenerationResult;
+  getBestUnplaced(): number;
+  getAttempt(): number;
+}
+
+export function createTimetableSolverSession(
   data: TimetableData,
-  options: { keepLocked?: boolean; restarts?: number; saIterations?: number; seed?: number } = {},
-): GenerationResult {
+  options: GenerationOptions = {},
+): TimetableSolverSession {
   const startTime = Date.now();
   const keepLocked = options.keepLocked !== false;
+  const untilZeroUnplaced = options.untilZeroUnplaced !== false;
   const restarts = options.restarts ?? 10;
   const saIterations = options.saIterations ?? 36000;
+  const maxTimeMs = options.maxTimeMs ?? (untilZeroUnplaced ? 30000 : 0);
+  const maxAttempts = options.maxAttempts ?? 0;
   const seed = options.seed ?? Math.floor(Math.random() * 1e9);
   const rng = createRng(seed);
 
@@ -1103,6 +1122,29 @@ export function generateTimetable(
     return true;
   }
 
+  const failWeights = new Float64Array(currItems.length);
+  const failCounts = new Int32Array(currItems.length);
+  const numSlotsTotal = numDays * totalPeriods;
+
+  function countValidSlots(state: SolverState, currIdx: number): number {
+    const ci = currItems[currIdx];
+    const cIdx = ci.classIdx;
+    const tIdx = ci.teacherIdx;
+    const valid = classValidSlots[cIdx];
+    let cnt = 0;
+    for (let i = 0; i < valid.length; i++) {
+      const slot = valid[i];
+      if (state.grid[cIdx][slot] !== -1) continue;
+      if (state.teacherBusy[tIdx][slot] !== -1) continue;
+      const d = Math.floor(slot / totalPeriods);
+      if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) continue;
+      const p = slot % totalPeriods;
+      if (teacherAvail[tIdx][d][p] === 0) continue;
+      cnt++;
+    }
+    return cnt;
+  }
+
   function tryEjectionPlace(state: SolverState, currIdx: number): boolean {
     const ci = currItems[currIdx];
     const cIdx = ci.classIdx;
@@ -1124,6 +1166,7 @@ export function generateTimetable(
       candidates[j] = tmp;
     }
 
+    // Case 0 & 1: Teacher free at slot — direct place or move class occupant to empty slot
     for (const { d, p, slot } of candidates) {
       if (state.teacherBusy[tIdx][slot] !== -1) continue;
       const otherCurr = state.grid[cIdx][slot];
@@ -1148,6 +1191,7 @@ export function generateTimetable(
       place(state, cIdx, d, p, otherCurr, false);
     }
 
+    // Case 2: Class slot empty, teacher busy in c2 — move c2's occupant to an empty slot
     for (const { d, p, slot } of candidates) {
       if (state.grid[cIdx][slot] !== -1) continue;
       const c2 = state.teacherBusy[tIdx][slot];
@@ -1170,6 +1214,7 @@ export function generateTimetable(
       place(state, c2, d, p, otherCurr, false);
     }
 
+    // Case 3a: Class slot empty, teacher busy in c2 — Kempe swap starting at c2
     for (const { d: d1, p: p1, slot: s1 } of candidates) {
       if (state.grid[cIdx][s1] !== -1) continue;
       const c2 = state.teacherBusy[tIdx][s1];
@@ -1185,10 +1230,437 @@ export function generateTimetable(
         }
       }
     }
+
+    // Case 3b: Teacher free at s1, class slot occupied — Kempe swap starting at cIdx with an empty slot s2
+    for (const { d: d1, p: p1, slot: s1 } of candidates) {
+      if (state.teacherBusy[tIdx][s1] !== -1) continue;
+      if (state.grid[cIdx][s1] === -1) continue;
+      for (const s2 of classValidSlots[cIdx]) {
+        if (s2 === s1 || state.grid[cIdx][s2] !== -1) continue;
+        if (tryKempeSwap(state, cIdx, s1, s2)) {
+          if (canPlaceSingle(state, currIdx, d1, p1)) {
+            place(state, cIdx, d1, p1, currIdx, false);
+            return true;
+          }
+          tryKempeSwap(state, cIdx, s1, s2);
+        }
+      }
+    }
+
+    // Case 3c: Both class slot and teacher busy — move both blockers to empty slots
+    for (const { d, p, slot } of candidates) {
+      const otherA = state.grid[cIdx][slot];
+      const c2 = state.teacherBusy[tIdx][slot];
+      if (otherA === -1 || c2 === -1 || c2 === cIdx || state.locked[c2][slot]) continue;
+      const otherB = state.grid[c2][slot];
+      if (otherB === -1) continue;
+
+      remove(state, cIdx, d, p);
+      remove(state, c2, d, p);
+
+      let placedA = -1;
+      for (const sA of classValidSlots[cIdx]) {
+        if (sA === slot) continue;
+        const dA = Math.floor(sA / totalPeriods);
+        const pA = sA % totalPeriods;
+        if (canPlaceSingle(state, otherA, dA, pA)) {
+          place(state, cIdx, dA, pA, otherA, false);
+          placedA = sA;
+          break;
+        }
+      }
+
+      if (placedA !== -1) {
+        let placedB = false;
+        for (const sB of classValidSlots[c2]) {
+          if (sB === slot) continue;
+          const dB = Math.floor(sB / totalPeriods);
+          const pB = sB % totalPeriods;
+          if (canPlaceSingle(state, otherB, dB, pB)) {
+            place(state, c2, dB, pB, otherB, false);
+            placedB = true;
+            break;
+          }
+        }
+        if (placedB && canPlaceSingle(state, currIdx, d, p)) {
+          place(state, cIdx, d, p, currIdx, false);
+          return true;
+        }
+        if (placedB) {
+          // shouldn't happen since slot was cleared, but keep invariant safe
+          for (const sB of classValidSlots[c2]) {
+            if (sB !== slot && state.grid[c2][sB] === otherB) {
+              remove(state, c2, Math.floor(sB / totalPeriods), sB % totalPeriods);
+              break;
+            }
+          }
+        }
+        remove(state, cIdx, Math.floor(placedA / totalPeriods), placedA % totalPeriods);
+      }
+
+      place(state, c2, d, p, otherB, false);
+      place(state, cIdx, d, p, otherA, false);
+    }
+
     return false;
   }
 
-  function runConstructive() {
+  // Recursive depth-limited ejection chain with exact LIFO rollback
+  interface UndoOp {
+    kind: 0 | 1; // 0 = removed (restore by place), 1 = placed (restore by remove)
+    cIdx: number;
+    d: number;
+    p: number;
+    currIdx: number;
+  }
+
+  function tryDeepEjection(
+    state: SolverState,
+    rootCurrIdx: number,
+    maxDepth: number,
+    nodeBudget: number,
+  ): boolean {
+    const undoOps: UndoOp[] = [];
+    const tabuSlot = new Uint8Array(numSlotsTotal);
+    const budget = { nodes: nodeBudget };
+
+    function loggedPlace(cIdx: number, d: number, p: number, currIdx: number) {
+      place(state, cIdx, d, p, currIdx, false);
+      undoOps.push({ kind: 1, cIdx, d, p, currIdx });
+    }
+
+    function loggedRemove(cIdx: number, d: number, p: number): number {
+      const removed = remove(state, cIdx, d, p);
+      if (removed !== -1) {
+        undoOps.push({ kind: 0, cIdx, d, p, currIdx: removed });
+      }
+      return removed;
+    }
+
+    function rollbackTo(mark: number) {
+      while (undoOps.length > mark) {
+        const op = undoOps.pop()!;
+        if (op.kind === 1) {
+          remove(state, op.cIdx, op.d, op.p);
+        } else {
+          place(state, op.cIdx, op.d, op.p, op.currIdx, false);
+        }
+      }
+    }
+
+    function recurse(currIdx: number, depthLeft: number): boolean {
+      if (budget.nodes <= 0) return false;
+      budget.nodes--;
+
+      const ci = currItems[currIdx];
+      const cIdx = ci.classIdx;
+      const tIdx = ci.teacherIdx;
+      const valid = classValidSlots[cIdx];
+
+      // Fast direct check (randomized offset)
+      if (valid.length > 0) {
+        const start = Math.floor(rng() * valid.length);
+        for (let i = 0; i < valid.length; i++) {
+          const slot = valid[(start + i) % valid.length];
+          const d = Math.floor(slot / totalPeriods);
+          const p = slot % totalPeriods;
+          if (canPlaceSingle(state, currIdx, d, p)) {
+            loggedPlace(cIdx, d, p, currIdx);
+            return true;
+          }
+        }
+      }
+
+      if (depthLeft <= 0) return false;
+
+      // Collect structurally feasible slots with 1 or 2 unlocked blockers
+      const cand: { slot: number; d: number; p: number; blockers: number; jitter: number }[] = [];
+      for (let i = 0; i < valid.length; i++) {
+        const slot = valid[i];
+        if (tabuSlot[slot]) continue;
+        if (state.locked[cIdx][slot]) continue;
+        const d = Math.floor(slot / totalPeriods);
+        if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) continue;
+        const p = slot % totalPeriods;
+        if (teacherAvail[tIdx][d][p] === 0) continue;
+
+        const occA = state.grid[cIdx][slot];
+        const c2 = state.teacherBusy[tIdx][slot];
+        if (c2 !== -1 && state.locked[c2][slot]) continue;
+
+        const blockers = (occA !== -1 ? 1 : 0) + (c2 !== -1 && c2 !== cIdx ? 1 : 0);
+        if (blockers === 0) continue;
+        // Avoid branching on 2-blocker swaps at deep recursion levels
+        if (blockers === 2 && depthLeft < 2) continue;
+        cand.push({ slot, d, p, blockers, jitter: rng() });
+      }
+
+      cand.sort((a, b) => a.blockers - b.blockers || a.jitter - b.jitter);
+      const limit = Math.min(cand.length, depthLeft >= 3 ? 6 : 9);
+
+      for (let i = 0; i < limit; i++) {
+        if (budget.nodes <= 0) break;
+        const { slot, d, p } = cand[i];
+        const mark = undoOps.length;
+        tabuSlot[slot] = 1;
+
+        const occA = state.grid[cIdx][slot];
+        const c2 = state.teacherBusy[tIdx][slot];
+        let b1 = -1;
+        let b2 = -1;
+
+        if (occA !== -1) {
+          b1 = loggedRemove(cIdx, d, p);
+        }
+        if (c2 !== -1 && c2 !== cIdx) {
+          b2 = loggedRemove(c2, d, p);
+        }
+
+        if (canPlaceSingle(state, currIdx, d, p)) {
+          loggedPlace(cIdx, d, p, currIdx);
+
+          let ok = true;
+          if (b1 !== -1) {
+            ok = recurse(b1, depthLeft - 1);
+          }
+          if (ok && b2 !== -1) {
+            ok = recurse(b2, depthLeft - 1);
+          }
+
+          if (ok) {
+            tabuSlot[slot] = 0;
+            return true;
+          }
+        }
+
+        rollbackTo(mark);
+        tabuSlot[slot] = 0;
+      }
+
+      return false;
+    }
+
+    return recurse(rootCurrIdx, maxDepth);
+  }
+
+  function insertPoolMRV(state: SolverState, pool: number[], forceFirstCurr = -1): number[] {
+    const remaining = new Int16Array(currItems.length);
+    for (let i = 0; i < pool.length; i++) {
+      remaining[pool[i]]++;
+    }
+
+    const activeIds: number[] = [];
+    for (let i = 0; i < currItems.length; i++) {
+      if (remaining[i] > 0) activeIds.push(i);
+    }
+
+    const unplaced: number[] = [];
+    let firstForced = forceFirstCurr;
+
+    while (activeIds.length > 0) {
+      let chosenPos = -1;
+      if (firstForced !== -1 && remaining[firstForced] > 0) {
+        chosenPos = activeIds.indexOf(firstForced);
+        firstForced = -1;
+      }
+
+      if (chosenPos === -1) {
+        let bestKey = Infinity;
+        for (let idx = 0; idx < activeIds.length; idx++) {
+          const cid = activeIds[idx];
+          const vCount = countValidSlots(state, cid);
+          if (vCount === 0) {
+            chosenPos = idx;
+            break;
+          }
+          const key =
+            vCount === 1
+              ? -1e6 + rng()
+              : vCount - failWeights[cid] * 0.22 - (remaining[cid] / Math.max(1, vCount)) * 2.5 + rng() * 0.7;
+          if (key < bestKey) {
+            bestKey = key;
+            chosenPos = idx;
+          }
+        }
+      }
+
+      const cid = activeIds[chosenPos];
+      const ci = currItems[cid];
+      const valid = classValidSlots[ci.classIdx];
+      let bestD = -1;
+      let bestP = -1;
+      let bestScore = Infinity;
+
+      for (let i = 0; i < valid.length; i++) {
+        const slot = valid[i];
+        const d = Math.floor(slot / totalPeriods);
+        const p = slot % totalPeriods;
+        if (!canPlaceSingle(state, cid, d, p)) continue;
+        // Light contention + soft score
+        let sc = scoreSlotPlacement(state, cid, d, p, 1) * 0.15 + rng() * 4;
+        if (teacherAvail[ci.teacherIdx][d][p] === 2) sc += 3;
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestD = d;
+          bestP = p;
+        }
+      }
+
+      if (bestD !== -1) {
+        place(state, ci.classIdx, bestD, bestP, cid, false);
+      } else if (!tryEjectionPlace(state, cid) && !tryDeepEjection(state, cid, 3, 120)) {
+        unplaced.push(cid);
+      }
+
+      remaining[cid]--;
+      if (remaining[cid] <= 0) {
+        activeIds.splice(chosenPos, 1);
+      }
+    }
+
+    return unplaced;
+  }
+
+  function repairUnplacedList(state: SolverState, unplacedIn: number[], deep: boolean): number[] {
+    let pending = [...unplacedIn];
+    // Sort pending so hardest lessons go first
+    pending.sort((a, b) => failWeights[b] - failWeights[a] || rng() - 0.5);
+
+    const still: number[] = [];
+    for (const currIdx of pending) {
+      const ci = currItems[currIdx];
+      let bestD = -1;
+      let bestP = -1;
+      let bestScore = Infinity;
+      for (const slot of classValidSlots[ci.classIdx]) {
+        const d = Math.floor(slot / totalPeriods);
+        const p = slot % totalPeriods;
+        if (!canPlaceSingle(state, currIdx, d, p)) continue;
+        const sc = scoreSlotPlacement(state, currIdx, d, p, 1);
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestD = d;
+          bestP = p;
+        }
+      }
+      if (bestD !== -1) {
+        place(state, ci.classIdx, bestD, bestP, currIdx, false);
+      } else if (tryEjectionPlace(state, currIdx)) {
+        // placed
+      } else if (deep && tryDeepEjection(state, currIdx, 4, 220)) {
+        // placed via deep chain
+      } else {
+        still.push(currIdx);
+      }
+    }
+    return still;
+  }
+
+  function repairWithLNS(
+    initialState: SolverState,
+    initialUnplaced: number[],
+    rounds: number,
+  ): { state: SolverState; unplaced: number[] } {
+    let working = cloneState(initialState);
+    let workingUnplaced = repairUnplacedList(working, initialUnplaced, true);
+    if (workingUnplaced.length === 0) {
+      return { state: working, unplaced: workingUnplaced };
+    }
+
+    let bestLocalState = cloneState(working);
+    let bestLocalUnplaced = [...workingUnplaced];
+
+    for (let r = 0; r < rounds; r++) {
+      if (bestLocalUnplaced.length === 0) break;
+
+      const trial = cloneState(working);
+      const targetIdx = Math.floor(rng() * workingUnplaced.length);
+      const targetCurr = workingUnplaced[targetIdx];
+      const targetCi = currItems[targetCurr];
+
+      // Shake up slot structure slightly with random valid Kempe swaps
+      const shakeMoves = 2 + Math.floor(rng() * 5);
+      for (let m = 0; m < shakeMoves; m++) {
+        const c = rng() < 0.6 ? targetCi.classIdx : Math.floor(rng() * numClasses);
+        const vc = classValidSlots[c];
+        if (vc.length > 1) {
+          const s1 = vc[Math.floor(rng() * vc.length)];
+          const s2 = vc[Math.floor(rng() * vc.length)];
+          if (s1 !== s2) tryKempeSwap(trial, c, s1, s2);
+        }
+      }
+
+      // Collect unlocked ruin candidates around target class and target teacher
+      const ruinCandidates: { cIdx: number; slot: number }[] = [];
+      const seenKey = new Set<number>();
+      const addCand = (cIdx: number, slot: number) => {
+        if (trial.grid[cIdx][slot] === -1 || trial.locked[cIdx][slot]) return;
+        const k = cIdx * numSlotsTotal + slot;
+        if (seenKey.has(k)) return;
+        seenKey.add(k);
+        ruinCandidates.push({ cIdx, slot });
+      };
+
+      // Slots in target class where target teacher is available
+      for (const slot of classValidSlots[targetCi.classIdx]) {
+        const d = Math.floor(slot / totalPeriods);
+        const p = slot % totalPeriods;
+        if (teacherAvail[targetCi.teacherIdx][d][p] !== 0) {
+          addCand(targetCi.classIdx, slot);
+          const busyClass = trial.teacherBusy[targetCi.teacherIdx][slot];
+          if (busyClass !== -1 && busyClass !== targetCi.classIdx) {
+            addCand(busyClass, slot);
+          }
+        }
+      }
+      // Also some other slots of target class and target teacher
+      for (const slot of classValidSlots[targetCi.classIdx]) {
+        if (rng() < 0.4) addCand(targetCi.classIdx, slot);
+      }
+      for (let slot = 0; slot < numSlotsTotal; slot++) {
+        const bc = trial.teacherBusy[targetCi.teacherIdx][slot];
+        if (bc !== -1) addCand(bc, slot);
+      }
+
+      // Shuffle and pick 4..10 cells to ruin
+      for (let i = ruinCandidates.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = ruinCandidates[i];
+        ruinCandidates[i] = ruinCandidates[j];
+        ruinCandidates[j] = tmp;
+      }
+
+      const ruinCount = Math.min(ruinCandidates.length, 4 + Math.floor(rng() * 7));
+      const pool: number[] = [...workingUnplaced];
+      for (let i = 0; i < ruinCount; i++) {
+        const { cIdx, slot } = ruinCandidates[i];
+        const d = Math.floor(slot / totalPeriods);
+        const p = slot % totalPeriods;
+        const removedCurr = remove(trial, cIdx, d, p);
+        if (removedCurr !== -1) pool.push(removedCurr);
+      }
+
+      let trialUnplaced = insertPoolMRV(trial, pool, targetCurr);
+      if (trialUnplaced.length > 0 && trialUnplaced.length <= bestLocalUnplaced.length + 1) {
+        trialUnplaced = repairUnplacedList(trial, trialUnplaced, true);
+      }
+
+      if (trialUnplaced.length < bestLocalUnplaced.length) {
+        bestLocalState = cloneState(trial);
+        bestLocalUnplaced = [...trialUnplaced];
+        working = trial;
+        workingUnplaced = trialUnplaced;
+      } else if (trialUnplaced.length <= workingUnplaced.length && rng() < 0.35) {
+        // Accept lateral move to escape plateau
+        working = trial;
+        workingUnplaced = trialUnplaced;
+      }
+    }
+
+    return { state: bestLocalState, unplaced: bestLocalUnplaced };
+  }
+
+  function runConstructiveStandard() {
     const state = createState();
     for (const lc of lockedCells) {
       if (canPlaceSingle(state, lc.currIdx, lc.d, lc.p)) {
@@ -1215,7 +1687,13 @@ export function generateTimetable(
     const prio = tasks.map((t) => {
       const ci = currItems[t.currIdx];
       const slack = teacherTotalAvail[ci.teacherIdx] - teacherTotalLoad[ci.teacherIdx];
-      return slack * 2 - teacherTotalLoad[ci.teacherIdx] * 0.5 + (t.size === 2 ? -15 : 0) + rng() * 4;
+      return (
+        slack * 2 -
+        teacherTotalLoad[ci.teacherIdx] * 0.5 -
+        failWeights[t.currIdx] * 3 +
+        (t.size === 2 ? -15 : 0) +
+        rng() * 4
+      );
     });
     const order = tasks.map((_, i) => i).sort((a, b) => prio[a] - prio[b]);
     const unplacedSingles: number[] = [];
@@ -1232,7 +1710,6 @@ export function generateTimetable(
         for (let d = 0; d < numDays; d++) {
           if (state.dayCurrCount[ci.id * numDays + d] + 2 > ci.maxPerDay) continue;
           for (let p = 0; p < totalPeriods - 1; p++) {
-            // Do not cross from morning into afternoon for a double block!
             if (p + 1 === morningMax) continue;
             const s1 = d * totalPeriods + p;
             const s2 = s1 + 1;
@@ -1274,252 +1751,493 @@ export function generateTimetable(
       }
     }
 
-    const stillUnplaced: number[] = [];
-    for (const currIdx of unplacedSingles) {
-      const ci = currItems[currIdx];
-      let bestD = -1;
-      let bestP = -1;
-      let bestScore = Infinity;
-      for (const slot of classValidSlots[ci.classIdx]) {
-        const d = Math.floor(slot / totalPeriods);
-        const p = slot % totalPeriods;
-        if (!canPlaceSingle(state, currIdx, d, p)) continue;
-        const sc = scoreSlotPlacement(state, currIdx, d, p, 1);
-        if (sc < bestScore) {
-          bestScore = sc;
-          bestD = d;
-          bestP = p;
-        }
-      }
-      if (bestD !== -1) place(state, ci.classIdx, bestD, bestP, currIdx, false);
-      else if (!tryEjectionPlace(state, currIdx)) stillUnplaced.push(currIdx);
-    }
-
-    return { state, unplaced: stillUnplaced, cost: evalTotalCost(state) };
+    const stillUnplaced = repairUnplacedList(state, unplacedSingles, false);
+    return { state, unplaced: stillUnplaced };
   }
 
-  let bestRun: ReturnType<typeof runConstructive> | null = null;
-  for (let r = 0; r < restarts; r++) {
-    const res = runConstructive();
-    if (
-      !bestRun ||
-      res.unplaced.length < bestRun.unplaced.length ||
-      (res.unplaced.length === bestRun.unplaced.length && res.cost < bestRun.cost)
-    ) {
-      bestRun = res;
+  function runConstructiveMRV(useLCV: boolean) {
+    const state = createState();
+    for (const lc of lockedCells) {
+      if (canPlaceSingle(state, lc.currIdx, lc.d, lc.p)) {
+        place(state, lc.cIdx, lc.d, lc.p, lc.currIdx, true);
+      }
     }
-    if (bestRun.unplaced.length === 0 && bestRun.cost === 0) break;
+
+    const remaining = new Int16Array(currItems.length);
+    const activeIds: number[] = [];
+    for (const ci of currItems) {
+      const rem = ci.weeklyLessons - lockedCountByCurr[ci.id];
+      if (rem > 0) {
+        remaining[ci.id] = rem;
+        activeIds.push(ci.id);
+      }
+    }
+
+    const unplaced: number[] = [];
+
+    while (activeIds.length > 0) {
+      let chosenPos = 0;
+      let bestKey = Infinity;
+      let minValid = Infinity;
+
+      for (let idx = 0; idx < activeIds.length; idx++) {
+        const cid = activeIds[idx];
+        const vCount = countValidSlots(state, cid);
+        if (vCount === 0) {
+          chosenPos = idx;
+          minValid = 0;
+          break;
+        }
+        const ci = currItems[cid];
+        const slack = teacherTotalAvail[ci.teacherIdx] - teacherTotalLoad[ci.teacherIdx];
+        const key =
+          vCount === 1
+            ? -1e6 + rng()
+            : vCount -
+              failWeights[cid] * 0.25 +
+              slack * 0.08 -
+              (remaining[cid] / Math.max(1, vCount)) * 2.8 +
+              rng() * 0.85;
+        if (key < bestKey) {
+          bestKey = key;
+          chosenPos = idx;
+          minValid = vCount;
+        }
+      }
+
+      const cid = activeIds[chosenPos];
+      const ci = currItems[cid];
+
+      if (minValid === 0) {
+        if (!tryEjectionPlace(state, cid) && !tryDeepEjection(state, cid, 3, 140)) {
+          unplaced.push(cid);
+        }
+      } else {
+        const valid = classValidSlots[ci.classIdx];
+        let bestD = -1;
+        let bestP = -1;
+        let bestScore = Infinity;
+
+        for (let i = 0; i < valid.length; i++) {
+          const slot = valid[i];
+          const d = Math.floor(slot / totalPeriods);
+          const p = slot % totalPeriods;
+          if (!canPlaceSingle(state, cid, d, p)) continue;
+
+          let sc = 0;
+          if (useLCV) {
+            // Least Constraining Value: count how many remaining lessons compete for this slot
+            const [cStart, cEnd] = classCurrRanges[ci.classIdx];
+            for (let other = cStart; other < cEnd; other++) {
+              if (other === cid || remaining[other] <= 0) continue;
+              const oCi = currItems[other];
+              if (
+                teacherAvail[oCi.teacherIdx][d][p] !== 0 &&
+                state.teacherBusy[oCi.teacherIdx][slot] === -1 &&
+                state.dayCurrCount[other * numDays + d] + 1 <= oCi.maxPerDay
+              ) {
+                sc += 1.0 + failWeights[other] * 0.05;
+              }
+            }
+            // Contention on the same teacher in other classes
+            for (let j = 0; j < activeIds.length; j++) {
+              const other = activeIds[j];
+              if (other === cid) continue;
+              const oCi = currItems[other];
+              if (oCi.teacherIdx !== ci.teacherIdx) continue;
+              if (
+                classSlotActive[oCi.classIdx][slot] === 1 &&
+                state.grid[oCi.classIdx][slot] === -1 &&
+                state.dayCurrCount[other * numDays + d] + 1 <= oCi.maxPerDay
+              ) {
+                sc += 1.5 + failWeights[other] * 0.08;
+              }
+            }
+            if (teacherAvail[ci.teacherIdx][d][p] === 2) sc += 0.6;
+            sc += rng() * 1.4;
+          } else {
+            sc = scoreSlotPlacement(state, cid, d, p, 1) * 0.25 + rng() * 5;
+          }
+
+          if (sc < bestScore) {
+            bestScore = sc;
+            bestD = d;
+            bestP = p;
+          }
+        }
+
+        if (bestD !== -1) {
+          place(state, ci.classIdx, bestD, bestP, cid, false);
+        } else {
+          unplaced.push(cid);
+        }
+      }
+
+      remaining[cid]--;
+      if (remaining[cid] <= 0) {
+        activeIds.splice(chosenPos, 1);
+      }
+    }
+
+    return { state, unplaced };
   }
 
-  const state = bestRun!.state;
-  const unplacedList = bestRun!.unplaced;
-  let currentCost = evalTotalCost(state);
-  let bestState = cloneState(state);
-  let bestCost = currentCost;
+  let bestState: SolverState | null = null;
+  let bestUnplaced: number[] = [];
+  let bestCost = Infinity;
+  let attempt = 0;
+  let lastAttemptUnplaced = Infinity;
+  let zeroUnplacedBonusSamples = 0;
 
-  if (numClasses > 0 && currentCost > 0) {
-    const startTemp = 95;
-    const endTemp = 0.8;
-    const cooling = Math.pow(endTemp / startTemp, 1 / Math.max(1, saIterations));
-    let temp = startTemp;
-
-    const acceptSA = (delta: number) => {
-      if (delta <= 0) {
-        currentCost += delta;
-        return true;
-      }
-      if (rng() < Math.exp(-delta / temp)) {
-        currentCost += delta;
-        return true;
-      }
-      return false;
-    };
-
-    for (let iter = 0; iter < saIterations; iter++) {
-      if (bestCost === 0) break;
-      let moved = false;
-      const moveRoll = rng();
-
-      if (moveRoll < 0.3 && numTeachers > 0) {
-        const tStart = Math.floor(rng() * numTeachers);
-        let targetT = -1;
-        let targetD = -1;
-        let gapP = -1;
-        let edgeP = -1;
-        for (let offset = 0; offset < numTeachers; offset++) {
-          const t = (tStart + offset) % numTeachers;
-          const busy = state.teacherBusy[t];
-          for (let d = 0; d < numDays; d++) {
-            const base = d * totalPeriods;
-            // Check morning gaps
-            let first = -1;
-            let last = -1;
-            let cnt = 0;
-            for (let p = 0; p < morningMax; p++) {
-              if (busy[base + p] !== -1) {
-                if (first === -1) first = p;
-                last = p;
-                cnt++;
-              }
-            }
-            if (first !== -1 && last - first + 1 > cnt) {
-              targetT = t;
-              targetD = d;
-              for (let p = first + 1; p < last; p++) {
-                if (busy[base + p] === -1) {
-                  gapP = p;
-                  break;
-                }
-              }
-              edgeP = rng() < 0.5 ? first : last;
-              break;
-            }
-          }
-          if (targetT !== -1) break;
-        }
-        if (targetT !== -1) {
-          const sEdge = targetD * totalPeriods + edgeP;
-          const cEdge = state.teacherBusy[targetT][sEdge];
-          if (cEdge !== -1) {
-            const validC = classValidSlots[cEdge];
-            const gapSlot = targetD * totalPeriods + gapP;
-            if (validC.length > 0) {
-              const sTarget =
-                rng() < 0.55 && classSlotActive[cEdge][gapSlot] === 1
-                  ? gapSlot
-                  : validC[Math.floor(rng() * validC.length)];
-              moved = tryKempeSwap(state, cEdge, sEdge, sTarget, acceptSA);
-            }
-          }
-        }
-      } else if (moveRoll < 0.55 && currItems.length > 0) {
-        const cIdx = Math.floor(rng() * numClasses);
-        const [startCI, endCI] = classCurrRanges[cIdx];
-        if (endCI > startCI) {
-          const g = state.grid[cIdx];
-          const ciStart = startCI + Math.floor(rng() * (endCI - startCI));
-          for (let k = 0; k < endCI - startCI; k++) {
-            const ciIdx = startCI + ((ciStart - startCI + k) % (endCI - startCI));
-            const ci = currItems[ciIdx];
-            if (ci.doubleMode !== 'prefer' || ci.weeklyLessons < 2 || ci.maxPerDay < 2) continue;
-            const singleSlots: { d: number; p: number; slot: number }[] = [];
-            for (let d = 0; d < numDays; d++) {
-              if (state.dayCurrCount[ciIdx * numDays + d] === 1) {
-                const base = d * totalPeriods;
-                for (let p = 0; p < totalPeriods; p++) {
-                  if (g[base + p] === ciIdx) {
-                    singleSlots.push({ d, p, slot: base + p });
-                    break;
-                  }
-                }
-              }
-            }
-            if (singleSlots.length >= 2) {
-              const a = singleSlots[Math.floor(rng() * singleSlots.length)];
-              let b = singleSlots[Math.floor(rng() * singleSlots.length)];
-              if (b.slot === a.slot) b = singleSlots[(singleSlots.indexOf(a) + 1) % singleSlots.length];
-              const adj: number[] = [];
-              const inMorn = b.p < morningMax;
-              const sStart = inMorn ? 0 : morningMax;
-              const sEnd = inMorn ? morningMax : totalPeriods;
-              if (b.p > sStart && classSlotActive[cIdx][b.d * totalPeriods + (b.p - 1)] === 1) {
-                adj.push(b.d * totalPeriods + (b.p - 1));
-              }
-              if (b.p + 1 < sEnd && classSlotActive[cIdx][b.d * totalPeriods + (b.p + 1)] === 1) {
-                adj.push(b.d * totalPeriods + (b.p + 1));
-              }
-              if (adj.length > 0) {
-                moved = tryKempeSwap(state, cIdx, a.slot, adj[Math.floor(rng() * adj.length)], acceptSA);
-              }
-              break;
-            }
-          }
-        }
-      }
-
-      if (!moved) {
-        const cIdx = Math.floor(rng() * numClasses);
-        const validC = classValidSlots[cIdx];
-        if (validC.length > 1) {
-          const s1 = validC[Math.floor(rng() * validC.length)];
-          const s2 = validC[Math.floor(rng() * validC.length)];
-          if (s1 !== s2 && (state.grid[cIdx][s1] !== -1 || state.grid[cIdx][s2] !== -1)) {
-            tryKempeSwap(state, cIdx, s1, s2, acceptSA);
-          }
-        }
-      }
-
-      if (currentCost < bestCost) {
-        bestCost = currentCost;
-        bestState = cloneState(state);
-      }
-      temp *= cooling;
-    }
-
-    const acceptStrict = (delta: number) => {
-      if (delta < 0) {
-        bestCost += delta;
-        return true;
-      }
-      return false;
-    };
-
-    for (let pass = 0; pass < 3; pass++) {
-      let improved = false;
-      for (let cIdx = 0; cIdx < numClasses; cIdx++) {
-        const validC = classValidSlots[cIdx];
-        for (let a = 0; a < validC.length; a++) {
-          const s1 = validC[a];
-          for (let b = a + 1; b < validC.length; b++) {
-            const s2 = validC[b];
-            if (bestState.grid[cIdx][s1] === -1 && bestState.grid[cIdx][s2] === -1) continue;
-            if (tryKempeSwap(bestState, cIdx, s1, s2, acceptStrict)) improved = true;
-          }
-        }
-      }
-      if (!improved || bestCost === 0) break;
-    }
-  }
-
-  const finalUnplaced: UnplacedLesson[] = [];
-  for (const currIdx of unplacedList) {
-    if (!tryEjectionPlace(bestState, currIdx)) {
-      const ci = currItems[currIdx];
-      finalUnplaced.push({
+  function buildBottlenecks(): SolverBottleneck[] {
+    const list: SolverBottleneck[] = [];
+    for (let i = 0; i < currItems.length; i++) {
+      if (failCounts[i] <= 0) continue;
+      const ci = currItems[i];
+      list.push({
         classId: ci.classId,
         subjectId: ci.subjectId,
         teacherId: ci.teacherId,
         curriculumId: ci.origId,
+        failCount: failCounts[i],
       });
     }
+    list.sort((a, b) => b.failCount - a.failCount);
+    return list.slice(0, 8);
   }
 
-  const schedule = createEmptySchedule(classes, numDays, totalPeriods);
-  for (let cIdx = 0; cIdx < numClasses; cIdx++) {
-    const cls = classes[cIdx];
-    for (let d = 0; d < numDays; d++) {
-      for (let p = 0; p < totalPeriods; p++) {
-        const slot = d * totalPeriods + p;
-        const currIdx = bestState.grid[cIdx][slot];
-        if (currIdx !== -1) {
-          const ci = currItems[currIdx];
-          schedule[cls.id][d][p] = {
-            subjectId: ci.subjectId,
-            teacherId: ci.teacherId,
-            curriculumId: ci.origId,
-            locked: bestState.locked[cIdx][slot] === 1,
-          };
+  function runFeasibilityAttempt() {
+    attempt++;
+
+    // Choose constructive strategy:
+    // Attempts 1..2 use standard double-aware constructive (fast & tidy on normal schedules).
+    // If we still have unplaced lessons, alternate Dynamic MRV+LCV, MRV+soft, and fail-weighted standard.
+    let res: { state: SolverState; unplaced: number[] };
+    if (attempt <= 2 || (bestState !== null && bestUnplaced.length === 0)) {
+      res = runConstructiveStandard();
+    } else if (attempt % 3 === 0) {
+      res = runConstructiveMRV(true);
+    } else if (attempt % 3 === 1) {
+      res = runConstructiveMRV(false);
+    } else {
+      res = runConstructiveStandard();
+    }
+
+    if (res.unplaced.length > 0) {
+      const lnsRounds = attempt === 1 ? 10 : res.unplaced.length <= 4 ? 26 : 16;
+      res = repairWithLNS(res.state, res.unplaced, lnsRounds);
+    }
+
+    // Update adaptive conflict weights & failure diagnostics
+    if (res.unplaced.length > 0) {
+      const seenTeacher = new Set<number>();
+      const seenClass = new Set<number>();
+      for (const cid of res.unplaced) {
+        failCounts[cid]++;
+        failWeights[cid] = Math.min(400, failWeights[cid] + 10);
+        seenTeacher.add(currItems[cid].teacherIdx);
+        seenClass.add(currItems[cid].classIdx);
+      }
+      for (let i = 0; i < currItems.length; i++) {
+        if (seenTeacher.has(currItems[i].teacherIdx)) {
+          failWeights[i] = Math.min(400, failWeights[i] + 1.2);
+        }
+        if (seenClass.has(currItems[i].classIdx)) {
+          failWeights[i] = Math.min(400, failWeights[i] + 0.6);
         }
       }
     }
+
+    const cost = evalTotalCost(res.state);
+    lastAttemptUnplaced = res.unplaced.length;
+
+    if (
+      bestState === null ||
+      res.unplaced.length < bestUnplaced.length ||
+      (res.unplaced.length === bestUnplaced.length && cost < bestCost)
+    ) {
+      bestState = res.state;
+      bestUnplaced = res.unplaced;
+      bestCost = cost;
+    }
+
+    const elapsed = Date.now() - startTime;
+    let done = false;
+
+    if (bestUnplaced.length === 0) {
+      // If we hit 0 unplaced quickly on early attempts, grab a few extra fast samples to pick the cleanest start for SA
+      if (attempt === 1) zeroUnplacedBonusSamples = Math.min(restarts, 6);
+      if (bestCost === 0 || attempt >= zeroUnplacedBonusSamples || elapsed > 350) {
+        done = true;
+      }
+    } else if (!untilZeroUnplaced) {
+      if (attempt >= restarts) done = true;
+    } else {
+      if (maxTimeMs > 0 && elapsed >= maxTimeMs) done = true;
+      if (maxAttempts > 0 && attempt >= maxAttempts) done = true;
+    }
+
+    return {
+      attempt,
+      currentUnplaced: lastAttemptUnplaced,
+      bestUnplaced: bestUnplaced.length,
+      done,
+    };
+  }
+
+  function getProgress(phase: 'feasibility' | 'optimizing' = 'feasibility'): SolverProgress {
+    return {
+      phase,
+      attempt,
+      bestUnplaced: bestState ? bestUnplaced.length : 0,
+      currentUnplaced: lastAttemptUnplaced === Infinity ? 0 : lastAttemptUnplaced,
+      elapsedMs: Date.now() - startTime,
+      maxTimeMs: untilZeroUnplaced ? maxTimeMs : 0,
+      bottlenecks: buildBottlenecks(),
+    };
+  }
+
+  function finalize(stoppedEarly = false): GenerationResult {
+    if (!bestState) {
+      runFeasibilityAttempt();
+    }
+
+    const state = cloneState(bestState!);
+    let unplacedList = [...bestUnplaced];
+    let currentCost = evalTotalCost(state);
+    let optimizedState = cloneState(state);
+    let optimizedCost = currentCost;
+
+    // Phase 2: Quality optimization via Kempe-swap Simulated Annealing + deterministic hill climbing
+    // Kempe swaps preserve all placed lessons and never introduce hard conflicts!
+    if (numClasses > 0 && currentCost > 0) {
+      const startTemp = 95;
+      const endTemp = 0.8;
+      const cooling = Math.pow(endTemp / startTemp, 1 / Math.max(1, saIterations));
+      let temp = startTemp;
+
+      const acceptSA = (delta: number) => {
+        if (delta <= 0) {
+          currentCost += delta;
+          return true;
+        }
+        if (rng() < Math.exp(-delta / temp)) {
+          currentCost += delta;
+          return true;
+        }
+        return false;
+      };
+
+      for (let iter = 0; iter < saIterations; iter++) {
+        if (optimizedCost === 0) break;
+        let moved = false;
+        const moveRoll = rng();
+
+        if (moveRoll < 0.3 && numTeachers > 0) {
+          const tStart = Math.floor(rng() * numTeachers);
+          let targetT = -1;
+          let targetD = -1;
+          let gapP = -1;
+          let edgeP = -1;
+          for (let offset = 0; offset < numTeachers; offset++) {
+            const t = (tStart + offset) % numTeachers;
+            const busy = state.teacherBusy[t];
+            for (let d = 0; d < numDays; d++) {
+              const base = d * totalPeriods;
+              let first = -1;
+              let last = -1;
+              let cnt = 0;
+              for (let p = 0; p < morningMax; p++) {
+                if (busy[base + p] !== -1) {
+                  if (first === -1) first = p;
+                  last = p;
+                  cnt++;
+                }
+              }
+              if (first !== -1 && last - first + 1 > cnt) {
+                targetT = t;
+                targetD = d;
+                for (let p = first + 1; p < last; p++) {
+                  if (busy[base + p] === -1) {
+                    gapP = p;
+                    break;
+                  }
+                }
+                edgeP = rng() < 0.5 ? first : last;
+                break;
+              }
+            }
+            if (targetT !== -1) break;
+          }
+          if (targetT !== -1) {
+            const sEdge = targetD * totalPeriods + edgeP;
+            const cEdge = state.teacherBusy[targetT][sEdge];
+            if (cEdge !== -1) {
+              const validC = classValidSlots[cEdge];
+              const gapSlot = targetD * totalPeriods + gapP;
+              if (validC.length > 0) {
+                const sTarget =
+                  rng() < 0.55 && classSlotActive[cEdge][gapSlot] === 1
+                    ? gapSlot
+                    : validC[Math.floor(rng() * validC.length)];
+                moved = tryKempeSwap(state, cEdge, sEdge, sTarget, acceptSA);
+              }
+            }
+          }
+        } else if (moveRoll < 0.55 && currItems.length > 0) {
+          const cIdx = Math.floor(rng() * numClasses);
+          const [startCI, endCI] = classCurrRanges[cIdx];
+          if (endCI > startCI) {
+            const g = state.grid[cIdx];
+            const ciStart = startCI + Math.floor(rng() * (endCI - startCI));
+            for (let k = 0; k < endCI - startCI; k++) {
+              const ciIdx = startCI + ((ciStart - startCI + k) % (endCI - startCI));
+              const ci = currItems[ciIdx];
+              if (ci.doubleMode !== 'prefer' || ci.weeklyLessons < 2 || ci.maxPerDay < 2) continue;
+              const singleSlots: { d: number; p: number; slot: number }[] = [];
+              for (let d = 0; d < numDays; d++) {
+                if (state.dayCurrCount[ciIdx * numDays + d] === 1) {
+                  const base = d * totalPeriods;
+                  for (let p = 0; p < totalPeriods; p++) {
+                    if (g[base + p] === ciIdx) {
+                      singleSlots.push({ d, p, slot: base + p });
+                      break;
+                    }
+                  }
+                }
+              }
+              if (singleSlots.length >= 2) {
+                const a = singleSlots[Math.floor(rng() * singleSlots.length)];
+                let b = singleSlots[Math.floor(rng() * singleSlots.length)];
+                if (b.slot === a.slot) b = singleSlots[(singleSlots.indexOf(a) + 1) % singleSlots.length];
+                const adj: number[] = [];
+                const inMorn = b.p < morningMax;
+                const sStart = inMorn ? 0 : morningMax;
+                const sEnd = inMorn ? morningMax : totalPeriods;
+                if (b.p > sStart && classSlotActive[cIdx][b.d * totalPeriods + (b.p - 1)] === 1) {
+                  adj.push(b.d * totalPeriods + (b.p - 1));
+                }
+                if (b.p + 1 < sEnd && classSlotActive[cIdx][b.d * totalPeriods + (b.p + 1)] === 1) {
+                  adj.push(b.d * totalPeriods + (b.p + 1));
+                }
+                if (adj.length > 0) {
+                  moved = tryKempeSwap(state, cIdx, a.slot, adj[Math.floor(rng() * adj.length)], acceptSA);
+                }
+                break;
+              }
+            }
+          }
+        }
+
+        if (!moved) {
+          const cIdx = Math.floor(rng() * numClasses);
+          const validC = classValidSlots[cIdx];
+          if (validC.length > 1) {
+            const s1 = validC[Math.floor(rng() * validC.length)];
+            const s2 = validC[Math.floor(rng() * validC.length)];
+            if (s1 !== s2 && (state.grid[cIdx][s1] !== -1 || state.grid[cIdx][s2] !== -1)) {
+              tryKempeSwap(state, cIdx, s1, s2, acceptSA);
+            }
+          }
+        }
+
+        if (currentCost < optimizedCost) {
+          optimizedCost = currentCost;
+          optimizedState = cloneState(state);
+        }
+        temp *= cooling;
+      }
+
+      const acceptStrict = (delta: number) => {
+        if (delta < 0) {
+          optimizedCost += delta;
+          return true;
+        }
+        return false;
+      };
+
+      for (let pass = 0; pass < 3; pass++) {
+        let improved = false;
+        for (let cIdx = 0; cIdx < numClasses; cIdx++) {
+          const validC = classValidSlots[cIdx];
+          for (let a = 0; a < validC.length; a++) {
+            const s1 = validC[a];
+            for (let b = a + 1; b < validC.length; b++) {
+              const s2 = validC[b];
+              if (optimizedState.grid[cIdx][s1] === -1 && optimizedState.grid[cIdx][s2] === -1) continue;
+              if (tryKempeSwap(optimizedState, cIdx, s1, s2, acceptStrict)) improved = true;
+            }
+          }
+        }
+        if (!improved || optimizedCost === 0) break;
+      }
+    }
+
+    // One final repair sweep if anything remained unplaced (SA may have opened new Kempe paths)
+    if (unplacedList.length > 0) {
+      unplacedList = repairUnplacedList(optimizedState, unplacedList, true);
+    }
+
+    const finalUnplaced: UnplacedLesson[] = unplacedList.map((currIdx) => {
+      const ci = currItems[currIdx];
+      return {
+        classId: ci.classId,
+        subjectId: ci.subjectId,
+        teacherId: ci.teacherId,
+        curriculumId: ci.origId,
+      };
+    });
+
+    const schedule = createEmptySchedule(classes, numDays, totalPeriods);
+    for (let cIdx = 0; cIdx < numClasses; cIdx++) {
+      const cls = classes[cIdx];
+      for (let d = 0; d < numDays; d++) {
+        for (let p = 0; p < totalPeriods; p++) {
+          const slot = d * totalPeriods + p;
+          const currIdx = optimizedState.grid[cIdx][slot];
+          if (currIdx !== -1) {
+            const ci = currItems[currIdx];
+            schedule[cls.id][d][p] = {
+              subjectId: ci.subjectId,
+              teacherId: ci.teacherId,
+              curriculumId: ci.origId,
+              locked: optimizedState.locked[cIdx][slot] === 1,
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      schedule,
+      unplaced: finalUnplaced,
+      evaluation: evaluateSchedule(data, schedule),
+      elapsedMs: Date.now() - startTime,
+      attempts: attempt,
+      stoppedEarly,
+      bottlenecks: finalUnplaced.length > 0 ? buildBottlenecks() : [],
+    };
   }
 
   return {
-    schedule,
-    unplaced: finalUnplaced,
-    evaluation: evaluateSchedule(data, schedule),
-    elapsedMs: Date.now() - startTime,
+    runFeasibilityAttempt,
+    getProgress,
+    finalize,
+    getBestUnplaced: () => (bestState ? bestUnplaced.length : 0),
+    getAttempt: () => attempt,
   };
+}
+
+export function generateTimetable(
+  data: TimetableData,
+  options: GenerationOptions = {},
+): GenerationResult {
+  const session = createTimetableSolverSession(data, options);
+  while (true) {
+    const step = session.runFeasibilityAttempt();
+    if (step.done) break;
+  }
+  return session.finalize(false);
 }
 
 export function checkManualSwap(

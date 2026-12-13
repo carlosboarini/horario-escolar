@@ -3,6 +3,7 @@ import {
   Download,
   FileJson,
   FileSpreadsheet,
+  Loader2,
   Menu,
   Moon,
   Printer,
@@ -16,6 +17,7 @@ interface TopbarProps {
   activeTab: ActiveTab;
   schoolName: string;
   theme: 'light' | 'dark';
+  isGenerating: boolean;
   onToggleTheme: () => void;
   onGenerate: () => void;
   onOpenMobileMenu: () => void;
@@ -38,6 +40,7 @@ export function Topbar({
   activeTab,
   schoolName,
   theme,
+  isGenerating,
   onToggleTheme,
   onGenerate,
   onOpenMobileMenu,
@@ -214,9 +217,14 @@ export function Topbar({
           />
         </div>
 
-        <button type="button" className="btn btn-primary" onClick={onGenerate}>
-          <Sparkles size={15} />
-          <span>Gerar Horário</span>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={onGenerate}
+          disabled={isGenerating}
+        >
+          {isGenerating ? <Loader2 size={15} className="spin" /> : <Sparkles size={15} />}
+          <span>{isGenerating ? 'Buscando...' : 'Gerar Horário'}</span>
         </button>
       </div>
     </header>

@@ -27,15 +27,20 @@ import {
 } from './engine/solver';
 import type {
   ActiveTab,
+  GenerationOptions,
+  GenerationResult,
   GradeViewMode,
   PrintMode,
   SchoolClass,
   SchoolConfig,
+  SolverBottleneck,
+  SolverProgress,
   Subject,
   Teacher,
   TimetableData,
   TimetableGrid,
 } from './types/timetable';
+import type { SolverWorkerRequest, SolverWorkerResponse } from './engine/solver.worker';
 import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
 
 const STORAGE_KEY = 'horario_escolar_react_v3';
@@ -160,21 +165,37 @@ export default function App() {
   const [selectedTeacherId, setSelectedTeacherId] = useState<string>(() => data.teachers[0]?.id ?? '');
   const [selectedMasterDay, setSelectedMasterDay] = useState<number>(0);
   const [keepLocked, setKeepLocked] = useState<boolean>(true);
+  const [untilZeroUnplaced, setUntilZeroUnplaced] = useState<boolean>(true);
+  const [maxSearchSeconds, setMaxSearchSeconds] = useState<number>(30);
+  const [solverProgress, setSolverProgress] = useState<SolverProgress | null>(null);
+  const [lastBottlenecks, setLastBottlenecks] = useState<SolverBottleneck[]>([]);
+  const [lastAttempts, setLastAttempts] = useState<number | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [undoStack, setUndoStack] = useState<TimetableGrid[]>([]);
   const [lastGenMs, setLastGenMs] = useState<number | null>(null);
   const [printMode, setPrintMode] = useState<PrintMode>('current');
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'success' | 'warning' | 'danger' } | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const runIdRef = useRef<number>(0);
+
+  const isGenerating = solverProgress !== null;
 
   const showToast = useCallback(
     (msg: string, tone: 'info' | 'success' | 'warning' | 'danger' = 'info') => {
       setToast({ msg, tone });
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
-      toastTimer.current = window.setTimeout(() => setToast(null), 4200);
+      toastTimer.current = window.setTimeout(() => setToast(null), 4800);
     },
     [],
   );
+
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -231,23 +252,128 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeTab, undoStack.length, handleUndo]);
 
+  const applyGenerationResult = useCallback(
+    (snapshotData: TimetableData, res: GenerationResult) => {
+      pushUndo(snapshotData);
+      setData((d) => ({ ...d, schedule: res.schedule, unplaced: res.unplaced }));
+      setLastGenMs(res.elapsedMs);
+      setLastAttempts(res.attempts ?? null);
+      setLastBottlenecks(res.bottlenecks ?? []);
+      setSolverProgress(null);
+      setActiveTab('grade');
+      const ev = res.evaluation;
+      const attTxt = res.attempts && res.attempts > 1 ? ` em ${res.attempts} tentativas` : '';
+      const timeTxt =
+        res.elapsedMs >= 1000 ? `${(res.elapsedMs / 1000).toFixed(1)} s` : `${res.elapsedMs} ms`;
+      if (res.unplaced.length === 0 && ev.hardConflicts.length === 0) {
+        showToast(
+          `Grade 100% alocada (${timeTxt}${attTxt}) — ${ev.totalLessonsPlaced}/${ev.totalLessonsExpected} aulas, ${ev.totalTeacherGaps} janela(s), ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
+          'success',
+        );
+      } else {
+        showToast(
+          `Melhor grade aplicada (${timeTxt}${attTxt}) — ${res.unplaced.length} aula(s) não alocada(s). Veja os gargalos abaixo da grade.`,
+          'warning',
+        );
+      }
+    },
+    [pushUndo, showToast],
+  );
+
+  const handleStopAndApply = useCallback(() => {
+    if (!workerRef.current || !isGenerating) return;
+    const msg: SolverWorkerRequest = { type: 'stop', runId: runIdRef.current };
+    workerRef.current.postMessage(msg);
+  }, [isGenerating]);
+
+  const handleCancelGenerate = useCallback(() => {
+    runIdRef.current += 1;
+    workerRef.current?.terminate();
+    workerRef.current = null;
+    setSolverProgress(null);
+    showToast('Busca cancelada. Grade anterior mantida.', 'info');
+  }, [showToast]);
+
   const handleGenerate = () => {
+    if (isGenerating) return;
     const val = validateInputs(data);
     if (val.errors.length > 0) {
       setActiveTab('grade');
       showToast(`Corrija ${val.errors.length} impedimento(s) antes de gerar.`, 'danger');
       return;
     }
-    pushUndo(data);
-    const res = generateTimetable(data, { keepLocked, restarts: 10, saIterations: 36000 });
-    setData((d) => ({ ...d, schedule: res.schedule, unplaced: res.unplaced }));
-    setLastGenMs(res.elapsedMs);
+
+    const options: GenerationOptions = {
+      keepLocked,
+      restarts: 10,
+      saIterations: 36000,
+      untilZeroUnplaced,
+      maxTimeMs: untilZeroUnplaced ? maxSearchSeconds * 1000 : 0,
+    };
+
+    const snapshotData = data;
     setActiveTab('grade');
-    const ev = res.evaluation;
-    showToast(
-      `Grade gerada em ${res.elapsedMs} ms — ${ev.totalLessonsPlaced}/${ev.totalLessonsExpected} aulas, ${ev.totalTeacherGaps} janela(s), ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
-      res.unplaced.length === 0 && ev.hardConflicts.length === 0 ? 'success' : 'warning',
-    );
+
+    if (typeof Worker === 'undefined') {
+      const res = generateTimetable(snapshotData, options);
+      applyGenerationResult(snapshotData, res);
+      return;
+    }
+
+    const runId = runIdRef.current + 1;
+    runIdRef.current = runId;
+
+    if (!workerRef.current) {
+      workerRef.current = new Worker(new URL('./engine/solver.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    }
+
+    const worker = workerRef.current;
+    worker.onmessage = (event: MessageEvent<SolverWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg || msg.runId !== runIdRef.current) return;
+
+      if (msg.type === 'progress') {
+        setSolverProgress(msg.progress);
+      } else if (msg.type === 'done') {
+        applyGenerationResult(snapshotData, msg.result);
+      } else if (msg.type === 'error') {
+        setSolverProgress(null);
+        showToast(msg.message || 'Erro ao gerar o horário.', 'danger');
+      }
+    };
+
+    worker.onerror = () => {
+      if (runIdRef.current !== runId) return;
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      setSolverProgress(null);
+      showToast('Falha no worker de geração. Executando modo direto...', 'warning');
+      const res = generateTimetable(snapshotData, {
+        ...options,
+        maxTimeMs: untilZeroUnplaced ? Math.min(options.maxTimeMs || 8000, 8000) : 0,
+      });
+      applyGenerationResult(snapshotData, res);
+    };
+
+    setSolverProgress({
+      phase: 'feasibility',
+      attempt: 0,
+      bestUnplaced: snapshotData.unplaced.length,
+      currentUnplaced: 0,
+      elapsedMs: 0,
+      maxTimeMs: options.maxTimeMs ?? 0,
+      bottlenecks: [],
+    });
+
+    const startMsg: SolverWorkerRequest = {
+      type: 'start',
+      runId,
+      data: snapshotData,
+      options,
+    };
+    worker.postMessage(startMsg);
   };
 
   const handleSwapCells = (
@@ -486,6 +612,7 @@ export default function App() {
             activeTab={activeTab}
             schoolName={data.school.name}
             theme={theme}
+            isGenerating={isGenerating}
             onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
             onGenerate={handleGenerate}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -542,6 +669,15 @@ export default function App() {
                 onSelectMasterDay={setSelectedMasterDay}
                 keepLocked={keepLocked}
                 onChangeKeepLocked={setKeepLocked}
+                untilZeroUnplaced={untilZeroUnplaced}
+                onChangeUntilZeroUnplaced={setUntilZeroUnplaced}
+                maxSearchSeconds={maxSearchSeconds}
+                onChangeMaxSearchSeconds={setMaxSearchSeconds}
+                solverProgress={solverProgress}
+                onStopAndApply={handleStopAndApply}
+                onCancelGenerate={handleCancelGenerate}
+                lastBottlenecks={lastBottlenecks}
+                lastAttempts={lastAttempts}
                 undoCount={undoStack.length}
                 onUndo={handleUndo}
                 onSwapCells={handleSwapCells}
