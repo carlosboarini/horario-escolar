@@ -1,0 +1,649 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ClassesView } from './components/ClassesView';
+import { PrintSheet } from './components/PrintSheet';
+import { ScheduleView } from './components/ScheduleView';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
+import { SubjectsView } from './components/SubjectsView';
+import { TeachersView } from './components/TeachersView';
+import { Topbar } from './components/Topbar';
+import {
+  SUBJECT_COLORS,
+  createBlankSchoolData,
+  createDefaultAfternoonPeriods,
+  createDefaultMorningPeriodsEM,
+  createDefaultMorningPeriodsFund,
+  createSampleSchoolData,
+  makeAvailability,
+} from './engine/sampleData';
+import {
+  checkManualSwap,
+  cloneSchedule,
+  evaluateSchedule,
+  generateTimetable,
+  getTotalPeriods,
+  isClassSlotActive,
+  validateInputs,
+} from './engine/solver';
+import type {
+  ActiveTab,
+  GradeViewMode,
+  PrintMode,
+  SchoolClass,
+  SchoolConfig,
+  Subject,
+  Teacher,
+  TimetableData,
+  TimetableGrid,
+} from './types/timetable';
+import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
+
+const STORAGE_KEY = 'horario_escolar_react_v3';
+const THEME_KEY = 'horario_escolar_theme';
+
+function normalizeData(raw: TimetableData): TimetableData {
+  const numDays = raw.school.days.length;
+  const morningMax = raw.school.maxPeriods || 7;
+  const afternoonMax = raw.school.afternoonMaxPeriods ?? 2;
+  const totalPeriods = morningMax + afternoonMax;
+
+  const defaultFundP = createDefaultMorningPeriodsFund();
+  const defaultEmP = createDefaultMorningPeriodsEM();
+  const defaultAftP = createDefaultAfternoonPeriods();
+
+  const afternoonPeriods = Array.from({ length: afternoonMax }, (_, i) => {
+    const existing = raw.school.afternoonPeriods?.[i];
+    if (existing) return { ...existing, index: morningMax + i, shift: 'afternoon' as const };
+    const def = defaultAftP[i];
+    return def
+      ? { ...def, index: morningMax + i }
+      : { index: morningMax + i, label: `${i + 1}ª Tarde`, start: '', end: '', shift: 'afternoon' as const };
+  });
+
+  const fundSeg = raw.school.segmentSchedules?.['Fundamental II'];
+  const emSeg = raw.school.segmentSchedules?.['Ensino Médio'];
+
+  const school: SchoolConfig = {
+    ...raw.school,
+    maxPeriods: morningMax,
+    afternoonMaxPeriods: afternoonMax,
+    afternoonPeriods,
+    segmentSchedules: {
+      'Fundamental II': {
+        breakAfterPeriod: fundSeg?.breakAfterPeriod ?? 2,
+        breakStart: fundSeg?.breakStart ?? '09:00',
+        breakEnd: fundSeg?.breakEnd ?? '09:30',
+        breakDurationMinutes: fundSeg?.breakDurationMinutes ?? 30,
+        periods: Array.from({ length: morningMax }, (_, i) =>
+          fundSeg?.periods?.[i] ?? defaultFundP[i] ?? { index: i, label: `${i + 1}ª Aula`, start: '', end: '', shift: 'morning' as const },
+        ),
+      },
+      'Ensino Médio': {
+        breakAfterPeriod: emSeg?.breakAfterPeriod ?? 3,
+        breakStart: emSeg?.breakStart ?? '09:50',
+        breakEnd: emSeg?.breakEnd ?? '10:20',
+        breakDurationMinutes: emSeg?.breakDurationMinutes ?? 30,
+        periods: Array.from({ length: morningMax }, (_, i) =>
+          emSeg?.periods?.[i] ?? raw.school.periods?.[i] ?? defaultEmP[i] ?? { index: i, label: `${i + 1}ª Aula`, start: '', end: '', shift: 'morning' as const },
+        ),
+      },
+    },
+  };
+
+  const teachers = raw.teachers.map((t) => {
+    const avail = Array.from({ length: numDays }, (_, d) =>
+      Array.from({ length: totalPeriods }, (_, p) => t.availability?.[d]?.[p] ?? 'available'),
+    );
+    return { ...t, availability: avail };
+  });
+
+  const classes = raw.classes.map((c) => {
+    const baseP = Math.min(c.periodsPerDay || morningMax, morningMax);
+    const dailyPeriods = Array.from({ length: numDays }, (_, d) => {
+      const val = Array.isArray(c.dailyPeriods) && c.dailyPeriods[d] !== undefined
+        ? Number(c.dailyPeriods[d])
+        : baseP;
+      return Math.max(0, Math.min(val || 0, morningMax));
+    });
+    const clsAfternoon = Array.from({ length: numDays }, (_, d) => {
+      const val = Array.isArray(c.afternoonPeriods) && c.afternoonPeriods[d] !== undefined
+        ? Number(c.afternoonPeriods[d])
+        : 0;
+      return Math.max(0, Math.min(val || 0, afternoonMax));
+    });
+    return {
+      ...c,
+      periodsPerDay: baseP,
+      dailyPeriods,
+      afternoonPeriods: clsAfternoon,
+    };
+  });
+
+  const schedule: TimetableGrid = {};
+  for (const cls of classes) {
+    schedule[cls.id] = Array.from({ length: numDays }, (_, d) =>
+      Array.from({ length: totalPeriods }, (_, p) => {
+        if (!isClassSlotActive(cls, d, p, morningMax, afternoonMax)) return null;
+        return raw.schedule?.[cls.id]?.[d]?.[p] ?? null;
+      }),
+    );
+  }
+
+  return { ...raw, school, teachers, classes, schedule };
+}
+
+function loadInitialData(): TimetableData {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as TimetableData;
+      if (parsed && parsed.school && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
+        return normalizeData(parsed);
+      }
+    }
+  } catch {
+    // fallback to sample
+  }
+  return createSampleSchoolData();
+}
+
+export default function App() {
+  const [data, setData] = useState<TimetableData>(loadInitialData);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('grade');
+  const [gradeMode, setGradeMode] = useState<GradeViewMode>('class');
+  const [selectedClassId, setSelectedClassId] = useState<string>(() => data.classes[0]?.id ?? '');
+  const [selectedTeacherId, setSelectedTeacherId] = useState<string>(() => data.teachers[0]?.id ?? '');
+  const [selectedMasterDay, setSelectedMasterDay] = useState<number>(0);
+  const [keepLocked, setKeepLocked] = useState<boolean>(true);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [undoStack, setUndoStack] = useState<TimetableGrid[]>([]);
+  const [lastGenMs, setLastGenMs] = useState<number | null>(null);
+  const [printMode, setPrintMode] = useState<PrintMode>('current');
+  const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'success' | 'warning' | 'danger' } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (msg: string, tone: 'info' | 'success' | 'warning' | 'danger' = 'info') => {
+      setToast({ msg, tone });
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), 4200);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // ignore
+    }
+  }, [data]);
+
+  const validation = useMemo(() => validateInputs(data), [data]);
+  const evaluation = useMemo(() => evaluateSchedule(data, data.schedule), [data]);
+
+  const pushUndo = useCallback((current: TimetableData) => {
+    const snap = cloneSchedule(
+      current.schedule,
+      current.classes,
+      current.school.days.length,
+      getTotalPeriods(current.school),
+    );
+    setUndoStack((prev) => [...prev.slice(-24), snap]);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setData((d) => ({ ...d, schedule: last }));
+      showToast('Último ajuste manual desfeito.', 'info');
+      return prev.slice(0, -1);
+    });
+  }, [showToast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && activeTab === 'grade') {
+        const tag = (document.activeElement as HTMLElement | null)?.tagName;
+        if (tag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, undoStack.length, handleUndo]);
+
+  const handleGenerate = () => {
+    const val = validateInputs(data);
+    if (val.errors.length > 0) {
+      setActiveTab('grade');
+      showToast(`Corrija ${val.errors.length} impedimento(s) antes de gerar.`, 'danger');
+      return;
+    }
+    pushUndo(data);
+    const res = generateTimetable(data, { keepLocked, restarts: 10, saIterations: 36000 });
+    setData((d) => ({ ...d, schedule: res.schedule, unplaced: res.unplaced }));
+    setLastGenMs(res.elapsedMs);
+    setActiveTab('grade');
+    const ev = res.evaluation;
+    showToast(
+      `Grade gerada em ${res.elapsedMs} ms — ${ev.totalLessonsPlaced}/${ev.totalLessonsExpected} aulas, ${ev.totalTeacherGaps} janela(s), ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
+      res.unplaced.length === 0 && ev.hardConflicts.length === 0 ? 'success' : 'warning',
+    );
+  };
+
+  const handleSwapCells = (
+    classId: string,
+    fromD: number,
+    fromP: number,
+    toD: number,
+    toP: number,
+  ) => {
+    const chk = checkManualSwap(data, data.schedule, classId, fromD, fromP, toD, toP);
+    if (!chk.valid) {
+      showToast(chk.hardReasons[0], 'danger');
+      return;
+    }
+    pushUndo(data);
+    setData((prev) => {
+      const nextSchedule = cloneSchedule(
+        prev.schedule,
+        prev.classes,
+        prev.school.days.length,
+        getTotalPeriods(prev.school),
+      );
+      const tmp = nextSchedule[classId][fromD][fromP];
+      nextSchedule[classId][fromD][fromP] = nextSchedule[classId][toD][toP];
+      nextSchedule[classId][toD][toP] = tmp;
+      return { ...prev, schedule: nextSchedule };
+    });
+    if (chk.softWarnings.length > 0) {
+      showToast(`Troca realizada com aviso: ${chk.softWarnings[0]}`, 'warning');
+    } else {
+      showToast('Horário atualizado sem conflitos.', 'success');
+    }
+  };
+
+  const handleToggleLock = (classId: string, day: number, period: number) => {
+    setData((prev) => {
+      const nextSchedule = cloneSchedule(
+        prev.schedule,
+        prev.classes,
+        prev.school.days.length,
+        getTotalPeriods(prev.school),
+      );
+      const cell = nextSchedule[classId]?.[day]?.[period];
+      if (!cell) return prev;
+      cell.locked = !cell.locked;
+      showToast(
+        cell.locked ? 'Aula travada — mantida ao regerar.' : 'Aula destravada.',
+        'info',
+      );
+      return { ...prev, schedule: nextSchedule };
+    });
+  };
+
+  const handlePrint = (mode: PrintMode) => {
+    setPrintMode(mode);
+    setTimeout(() => window.print(), 60);
+  };
+
+  const handleImportJSON = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as TimetableData;
+        if (!parsed?.school || !Array.isArray(parsed.classes) || !Array.isArray(parsed.teachers)) {
+          throw new Error('Formato inválido');
+        }
+        const normalized = normalizeData(parsed);
+        setData(normalized);
+        setSelectedClassId(normalized.classes[0]?.id ?? '');
+        setSelectedTeacherId(normalized.teachers[0]?.id ?? '');
+        setUndoStack([]);
+        showToast('Backup carregado com sucesso.', 'success');
+      } catch {
+        showToast('Arquivo JSON inválido.', 'danger');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  // Class CRUD
+  const handleAddClass = () => {
+    const id = `cls_${Math.random().toString(36).slice(2, 9)}`;
+    const maxP = data.school.maxPeriods;
+    const baseDaily = data.school.days.map((_, d) =>
+      Math.min(d === 1 || d === 3 ? 6 : 5, maxP),
+    );
+    const newCls: SchoolClass = {
+      id,
+      name: `Nova Turma ${data.classes.length + 1}`,
+      segment: 'Fundamental II',
+      periodsPerDay: Math.min(5, maxP),
+      dailyPeriods: baseDaily,
+      afternoonPeriods: data.school.days.map(() => 0),
+      curriculum: [],
+    };
+    setData((prev) => normalizeData({ ...prev, classes: [...prev.classes, newCls] }));
+    setSelectedClassId(id);
+  };
+
+  const handleUpdateClass = (classId: string, updater: (cls: SchoolClass) => SchoolClass) => {
+    setData((prev) =>
+      normalizeData({
+        ...prev,
+        classes: prev.classes.map((c) => (c.id === classId ? updater(c) : c)),
+      }),
+    );
+  };
+
+  const handleDeleteClass = (classId: string) => {
+    setData((prev) => {
+      const classes = prev.classes.filter((c) => c.id !== classId);
+      const schedule = { ...prev.schedule };
+      delete schedule[classId];
+      if (selectedClassId === classId) setSelectedClassId(classes[0]?.id ?? '');
+      return { ...prev, classes, schedule };
+    });
+    showToast('Turma removida.', 'info');
+  };
+
+  const handleCopyMatrix = (targetId: string, sourceId: string) => {
+    const src = data.classes.find((c) => c.id === sourceId);
+    if (!src) return;
+    handleUpdateClass(targetId, (c) => ({
+      ...c,
+      segment: src.segment,
+      periodsPerDay: src.periodsPerDay,
+      dailyPeriods: [...src.dailyPeriods],
+      afternoonPeriods: [...src.afternoonPeriods],
+      curriculum: src.curriculum.map((it) => ({
+        ...it,
+        id: `cur_${Math.random().toString(36).slice(2, 9)}`,
+      })),
+    }));
+    showToast(`Matriz e carga horária copiadas de ${src.name}.`, 'success');
+  };
+
+  // Teacher CRUD
+  const handleAddTeacher = () => {
+    const id = `t_${Math.random().toString(36).slice(2, 9)}`;
+    const newTeacher: Teacher = {
+      id,
+      name: `Prof. Novo ${data.teachers.length + 1}`,
+      subjectIds: data.subjects[0] ? [data.subjects[0].id] : [],
+      maxWeeklyLessons: 24,
+      availability: makeAvailability(data.school.days.length, getTotalPeriods(data.school)),
+    };
+    setData((prev) => ({ ...prev, teachers: [...prev.teachers, newTeacher] }));
+    setSelectedTeacherId(id);
+  };
+
+  const handleUpdateTeacher = (teacherId: string, updater: (t: Teacher) => Teacher) => {
+    setData((prev) => ({
+      ...prev,
+      teachers: prev.teachers.map((t) => (t.id === teacherId ? updater(t) : t)),
+    }));
+  };
+
+  const handleDeleteTeacher = (teacherId: string) => {
+    setData((prev) => {
+      const teachers = prev.teachers.filter((t) => t.id !== teacherId);
+      const classes = prev.classes.map((c) => ({
+        ...c,
+        curriculum: c.curriculum.map((it) =>
+          it.teacherId === teacherId ? { ...it, teacherId: '' } : it,
+        ),
+      }));
+      if (selectedTeacherId === teacherId) setSelectedTeacherId(teachers[0]?.id ?? '');
+      return { ...prev, teachers, classes };
+    });
+    showToast('Professor removido.', 'info');
+  };
+
+  // Subject CRUD
+  const handleAddSubject = (initial?: { name?: string; code?: string }) => {
+    const name = initial?.name?.trim() || 'Nova Disciplina';
+    const rawCode =
+      initial?.code?.trim() ||
+      name
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^A-Za-z]/g, '')
+        .slice(0, 4);
+    const newSubj: Subject = {
+      id: `subj_${Math.random().toString(36).slice(2, 9)}`,
+      name,
+      code: (rawCode || 'DISC').toUpperCase().slice(0, 6),
+      color: SUBJECT_COLORS[data.subjects.length % SUBJECT_COLORS.length],
+      defaultMaxPerDay: 2,
+      defaultDouble: 'neutral',
+    };
+    setData((prev) => ({ ...prev, subjects: [...prev.subjects, newSubj] }));
+    showToast(`Disciplina "${name}" adicionada.`, 'success');
+  };
+
+  const handleUpdateSubject = (subjectId: string, updater: (s: Subject) => Subject) => {
+    setData((prev) => ({
+      ...prev,
+      subjects: prev.subjects.map((s) => (s.id === subjectId ? updater(s) : s)),
+    }));
+  };
+
+  const handleDeleteSubject = (subjectId: string) => {
+    setData((prev) => ({
+      ...prev,
+      subjects: prev.subjects.filter((s) => s.id !== subjectId),
+      classes: prev.classes.map((c) => ({
+        ...c,
+        curriculum: c.curriculum.filter((it) => it.subjectId !== subjectId),
+      })),
+      teachers: prev.teachers.map((t) => ({
+        ...t,
+        subjectIds: t.subjectIds.filter((x) => x !== subjectId),
+      })),
+    }));
+    showToast('Disciplina removida.', 'info');
+  };
+
+  const handleUpdateSchool = (updater: (sc: SchoolConfig) => SchoolConfig) => {
+    setData((prev) => normalizeData({ ...prev, school: updater(prev.school) }));
+  };
+
+  return (
+    <>
+      <div className="app-shell no-print">
+        <Sidebar
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          data={data}
+          evaluation={evaluation}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
+
+        <div className="workspace">
+          <Topbar
+            activeTab={activeTab}
+            schoolName={data.school.name}
+            theme={theme}
+            onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            onGenerate={handleGenerate}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onPrint={handlePrint}
+            onExportClassesCSV={() => {
+              exportClassesCSV(data);
+              showToast('Planilha horario_turmas.csv exportada.', 'success');
+            }}
+            onExportTeachersCSV={() => {
+              exportTeachersCSV(data);
+              showToast('Planilha horario_professores.csv exportada.', 'success');
+            }}
+            onExportJSON={() => {
+              exportBackupJSON(data);
+              showToast('Backup JSON exportado.', 'success');
+            }}
+            onImportJSON={handleImportJSON}
+          />
+
+          <nav className="mobile-tabbar no-print" aria-label="Abas principais">
+            {(
+              [
+                { id: 'grade', label: 'Grade Horária' },
+                { id: 'turmas', label: `Turmas (${data.classes.length})` },
+                { id: 'professores', label: `Professores (${data.teachers.length})` },
+                { id: 'disciplinas', label: `Disciplinas (${data.subjects.length})` },
+                { id: 'config', label: 'Regras & Escola' },
+              ] as { id: ActiveTab; label: string }[]
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`chip-btn ${activeTab === t.id ? 'active' : ''}`}
+                onClick={() => setActiveTab(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </nav>
+
+          <main className="main-area">
+            {activeTab === 'grade' && (
+              <ScheduleView
+                data={data}
+                validation={validation}
+                evaluation={evaluation}
+                gradeMode={gradeMode}
+                onChangeGradeMode={setGradeMode}
+                selectedClassId={selectedClassId}
+                onSelectClassId={setSelectedClassId}
+                selectedTeacherId={selectedTeacherId}
+                onSelectTeacherId={setSelectedTeacherId}
+                selectedMasterDay={selectedMasterDay}
+                onSelectMasterDay={setSelectedMasterDay}
+                keepLocked={keepLocked}
+                onChangeKeepLocked={setKeepLocked}
+                undoCount={undoStack.length}
+                onUndo={handleUndo}
+                onSwapCells={handleSwapCells}
+                onToggleLock={handleToggleLock}
+                onJumpToTeacherEdit={(tid) => {
+                  setSelectedTeacherId(tid);
+                  setActiveTab('professores');
+                }}
+                lastGenMs={lastGenMs}
+              />
+            )}
+
+            {activeTab === 'turmas' && (
+              <ClassesView
+                data={data}
+                selectedClassId={selectedClassId}
+                onSelectClassId={setSelectedClassId}
+                onAddClass={handleAddClass}
+                onUpdateClass={handleUpdateClass}
+                onDeleteClass={handleDeleteClass}
+                onCopyMatrix={handleCopyMatrix}
+              />
+            )}
+
+            {activeTab === 'professores' && (
+              <TeachersView
+                data={data}
+                validation={validation}
+                selectedTeacherId={selectedTeacherId}
+                onSelectTeacherId={setSelectedTeacherId}
+                onAddTeacher={handleAddTeacher}
+                onUpdateTeacher={handleUpdateTeacher}
+                onDeleteTeacher={handleDeleteTeacher}
+              />
+            )}
+
+            {activeTab === 'disciplinas' && (
+              <SubjectsView
+                data={data}
+                onAddSubject={handleAddSubject}
+                onUpdateSubject={handleUpdateSubject}
+                onDeleteSubject={handleDeleteSubject}
+              />
+            )}
+
+            {activeTab === 'config' && (
+              <SettingsView
+                data={data}
+                onUpdateSchool={handleUpdateSchool}
+                onRestoreSample={() => {
+                  const sample = createSampleSchoolData();
+                  setData(sample);
+                  setSelectedClassId(sample.classes[0]?.id ?? '');
+                  setSelectedTeacherId(sample.teachers[0]?.id ?? '');
+                  setUndoStack([]);
+                  setActiveTab('grade');
+                  showToast('Escola exemplo (Colégio Horizonte) restaurada.', 'success');
+                }}
+                onStartBlank={() => {
+                  const blank = createBlankSchoolData();
+                  setData(blank);
+                  setSelectedClassId('');
+                  setSelectedTeacherId('');
+                  setUndoStack([]);
+                  setActiveTab('professores');
+                  showToast('Dados limpos. Comece cadastrando seus professores.', 'info');
+                }}
+              />
+            )}
+          </main>
+        </div>
+      </div>
+
+      <PrintSheet
+        data={data}
+        printMode={printMode}
+        gradeMode={gradeMode}
+        selectedClassId={selectedClassId}
+        selectedTeacherId={selectedTeacherId}
+      />
+
+      {toast && (
+        <div className="toast no-print" role="status">
+          <span
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: '50%',
+              flexShrink: 0,
+              background:
+                toast.tone === 'success'
+                  ? 'var(--success)'
+                  : toast.tone === 'danger'
+                    ? 'var(--danger)'
+                    : toast.tone === 'warning'
+                      ? 'var(--warning)'
+                      : 'var(--brand)',
+            }}
+          />
+          <span>{toast.msg}</span>
+        </div>
+      )}
+    </>
+  );
+}
