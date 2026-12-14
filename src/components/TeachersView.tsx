@@ -1,7 +1,20 @@
 import { Fragment, useEffect, useState } from 'react';
 import { Plus, Search, Trash2 } from 'lucide-react';
-import { getPeriodLabel, getTeacherAvailability, getTotalPeriods } from '../engine/solver';
-import type { AvailabilityStatus, Teacher, TimetableData, ValidationResult } from '../types/timetable';
+import {
+  doSegmentPeriodTimesDiffer,
+  getPeriodLabel,
+  getSegmentSchedule,
+  getTeacherAvailability,
+  getTeacherSegments,
+  getTotalPeriods,
+} from '../engine/solver';
+import type {
+  AvailabilityStatus,
+  SegmentType,
+  Teacher,
+  TimetableData,
+  ValidationResult,
+} from '../types/timetable';
 
 interface TeachersViewProps {
   data: TimetableData;
@@ -17,6 +30,23 @@ function nextStatus(st: AvailabilityStatus): AvailabilityStatus {
   if (st === 'available') return 'unavailable';
   if (st === 'unavailable') return 'prefer_not';
   return 'available';
+}
+
+function cloneMatrix(src: AvailabilityStatus[][]): AvailabilityStatus[][] {
+  return src.map((row) => [...row]);
+}
+
+function ensureSegmentAvailability(
+  t: Teacher,
+): Record<SegmentType, AvailabilityStatus[][]> {
+  return {
+    'Fundamental II': t.segmentAvailability?.['Fundamental II']
+      ? cloneMatrix(t.segmentAvailability['Fundamental II'])
+      : cloneMatrix(t.availability),
+    'Ensino Médio': t.segmentAvailability?.['Ensino Médio']
+      ? cloneMatrix(t.segmentAvailability['Ensino Médio'])
+      : cloneMatrix(t.availability),
+  };
 }
 
 export function TeachersView({
@@ -50,33 +80,77 @@ export function TeachersView({
 
   const selected = data.teachers.find((t) => t.id === selectedTeacherId) ?? data.teachers[0];
 
-  const setCellStatus = (teacher: Teacher, d: number, p: number, status: AvailabilityStatus) => {
+  const setCellStatus = (
+    teacher: Teacher,
+    d: number,
+    p: number,
+    status: AvailabilityStatus,
+    segment?: SegmentType,
+  ) => {
     onUpdateTeacher(teacher.id, (t) => {
-      const copy = t.availability.map((row) => [...row]);
+      if (segment) {
+        const segAvail = ensureSegmentAvailability(t);
+        segAvail[segment][d][p] = status;
+        return { ...t, segmentAvailability: segAvail };
+      }
+      const copy = cloneMatrix(t.availability);
       copy[d][p] = status;
+      if (t.segmentAvailability) {
+        const segAvail = ensureSegmentAvailability(t);
+        segAvail['Fundamental II'][d][p] = status;
+        segAvail['Ensino Médio'][d][p] = status;
+        return { ...t, availability: copy, segmentAvailability: segAvail };
+      }
       return { ...t, availability: copy };
     });
   };
 
-  const toggleDay = (teacher: Teacher, d: number) => {
-    const anyAvail = teacher.availability[d]?.some((st) => st !== 'unavailable');
+  const toggleDay = (teacher: Teacher, d: number, segments: SegmentType[]) => {
+    const checkSegs: SegmentType[] =
+      segments.length > 0 ? segments : ['Fundamental II', 'Ensino Médio'];
+    const anyAvail = Array.from({ length: totalPeriods }, (_, p) => p).some((p) =>
+      checkSegs.some((seg) => getTeacherAvailability(teacher, d, p, seg) !== 'unavailable'),
+    );
     const target: AvailabilityStatus = anyAvail ? 'unavailable' : 'available';
     onUpdateTeacher(teacher.id, (t) => {
-      const copy = t.availability.map((row) => [...row]);
+      const copy = cloneMatrix(t.availability);
       copy[d] = copy[d].map(() => target);
+      if (t.segmentAvailability) {
+        const segAvail = ensureSegmentAvailability(t);
+        for (const seg of checkSegs) {
+          segAvail[seg][d] = segAvail[seg][d].map(() => target);
+        }
+        return { ...t, availability: copy, segmentAvailability: segAvail };
+      }
       return { ...t, availability: copy };
     });
   };
 
-  const togglePeriod = (teacher: Teacher, p: number) => {
-    const anyAvail = data.school.days.some((_, d) => getTeacherAvailability(teacher, d, p) !== 'unavailable');
+  const togglePeriod = (teacher: Teacher, p: number, segment?: SegmentType) => {
+    const anyAvail = data.school.days.some(
+      (_, d) => getTeacherAvailability(teacher, d, p, segment) !== 'unavailable',
+    );
     const target: AvailabilityStatus = anyAvail ? 'unavailable' : 'available';
     onUpdateTeacher(teacher.id, (t) => {
-      const copy = t.availability.map((row) => {
-        const r = [...row];
-        r[p] = target;
-        return r;
-      });
+      if (segment) {
+        const segAvail = ensureSegmentAvailability(t);
+        for (let d = 0; d < data.school.days.length; d++) {
+          segAvail[segment][d][p] = target;
+        }
+        return { ...t, segmentAvailability: segAvail };
+      }
+      const copy = cloneMatrix(t.availability);
+      for (let d = 0; d < data.school.days.length; d++) {
+        copy[d][p] = target;
+      }
+      if (t.segmentAvailability) {
+        const segAvail = ensureSegmentAvailability(t);
+        for (let d = 0; d < data.school.days.length; d++) {
+          segAvail['Fundamental II'][d][p] = target;
+          segAvail['Ensino Médio'][d][p] = target;
+        }
+        return { ...t, availability: copy, segmentAvailability: segAvail };
+      }
       return { ...t, availability: copy };
     });
   };
@@ -87,6 +161,7 @@ export function TeachersView({
       availability: Array.from({ length: data.school.days.length }, () =>
         new Array<AvailabilityStatus>(totalPeriods).fill(status),
       ),
+      segmentAvailability: undefined,
     }));
   };
 
@@ -172,6 +247,19 @@ export function TeachersView({
           (() => {
             const load = validation.teacherLoad.get(selected.id) ?? 0;
             const avail = validation.teacherActiveSlots.get(selected.id) ?? 0;
+            const teacherSegments = getTeacherSegments(data.classes, selected.id);
+            const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
+            const showEM = teacherSegments.length === 0 || teacherSegments.includes('Ensino Médio');
+            const fundCfg = getSegmentSchedule(data.school, 'Fundamental II');
+            const emCfg = getSegmentSchedule(data.school, 'Ensino Médio');
+
+            const hasSplitPeriod =
+              showFund &&
+              showEM &&
+              Array.from({ length: morningMax }, (_, p) => p).some((p) =>
+                doSegmentPeriodTimesDiffer(data.school, p),
+              );
+
             const assignments: string[] = [];
             for (const c of data.classes) {
               for (const it of c.curriculum) {
@@ -267,11 +355,20 @@ export function TeachersView({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div className="toolbar-row">
                     <div>
-                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                        Grade de Disponibilidade (Manhã{afternoonMax > 0 ? ' + Tarde' : ''})
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 600 }}>
+                          Grade de Disponibilidade (Manhã{afternoonMax > 0 ? ' + Tarde' : ''})
+                        </span>
+                        <span className="pill pill-neutral" style={{ fontSize: 11.5 }}>
+                          {teacherSegments.length === 1
+                            ? teacherSegments[0]
+                            : 'Fundamental II + Ensino Médio'}
+                        </span>
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                         Clique ou arraste para pintar horários. Clique no dia ou tempo para alternar a coluna/linha inteira.
+                        {hasSplitPeriod &&
+                          ' Tempos com horários diferentes entre EM e Fund. II podem ser configurados separadamente.'}
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
@@ -315,7 +412,7 @@ export function TeachersView({
                                   fontWeight: 600,
                                 }}
                                 title="Alternar dia inteiro"
-                                onClick={() => toggleDay(selected, d)}
+                                onClick={() => toggleDay(selected, d, teacherSegments)}
                               >
                                 {day}
                               </button>
@@ -325,9 +422,91 @@ export function TeachersView({
                       </thead>
                       <tbody>
                         {Array.from({ length: totalPeriods }, (_, p) => {
-                          const pInfo = getPeriodLabel(data.school, p);
+                          const isMorning = p < morningMax;
+                          const differs = isMorning && doSegmentPeriodTimesDiffer(data.school, p);
+
+                          const rows: {
+                            key: string;
+                            label: string;
+                            start: string;
+                            end: string;
+                            segment?: SegmentType;
+                            tag?: string;
+                          }[] = [];
+
+                          if (isMorning && showFund && showEM && differs) {
+                            const emP = getPeriodLabel(data.school, p, 'Ensino Médio');
+                            const fundP = getPeriodLabel(data.school, p, 'Fundamental II');
+                            rows.push(
+                              {
+                                key: `${p}_em`,
+                                label: emP.label,
+                                start: emP.start,
+                                end: emP.end,
+                                segment: 'Ensino Médio',
+                                tag: 'EM',
+                              },
+                              {
+                                key: `${p}_fund`,
+                                label: fundP.label,
+                                start: fundP.start,
+                                end: fundP.end,
+                                segment: 'Fundamental II',
+                                tag: 'Fund. II',
+                              },
+                            );
+                            rows.sort((a, b) => a.start.localeCompare(b.start));
+                          } else if (isMorning && teacherSegments.length === 1) {
+                            const seg = teacherSegments[0];
+                            const pInfo = getPeriodLabel(data.school, p, seg);
+                            rows.push({
+                              key: `${p}_${seg}`,
+                              label: pInfo.label,
+                              start: pInfo.start,
+                              end: pInfo.end,
+                              segment: differs ? seg : undefined,
+                            });
+                          } else {
+                            const pInfo = getPeriodLabel(data.school, p);
+                            rows.push({
+                              key: String(p),
+                              label: pInfo.label,
+                              start: pInfo.start,
+                              end: pInfo.end,
+                            });
+                          }
+
+                          const showFundBreakHere =
+                            isMorning && showFund && fundCfg.breakAfterPeriod > 0 && p === fundCfg.breakAfterPeriod;
+                          const showEmBreakHere =
+                            isMorning &&
+                            showEM &&
+                            emCfg.breakAfterPeriod > 0 &&
+                            p === emCfg.breakAfterPeriod &&
+                            (!showFund || emCfg.breakAfterPeriod !== fundCfg.breakAfterPeriod);
+
                           return (
                             <Fragment key={p}>
+                              {showFundBreakHere && (
+                                <tr className="break-row">
+                                  <td colSpan={data.school.days.length + 1}>
+                                    Intervalo Fundamental II ({fundCfg.breakStart}–{fundCfg.breakEnd})
+                                    {showEM && emCfg.breakAfterPeriod !== fundCfg.breakAfterPeriod
+                                      ? ` • Ensino Médio segue na ${p + 1}ª aula (${emCfg.periods[p]?.start}–${emCfg.periods[p]?.end})`
+                                      : ''}
+                                  </td>
+                                </tr>
+                              )}
+                              {showEmBreakHere && (
+                                <tr className="break-row">
+                                  <td colSpan={data.school.days.length + 1}>
+                                    Intervalo Ensino Médio ({emCfg.breakStart}–{emCfg.breakEnd})
+                                    {showFund && fundCfg.breakAfterPeriod !== emCfg.breakAfterPeriod
+                                      ? ` • Fundamental II segue na ${p}ª aula até ${fundCfg.periods[p - 1]?.end}`
+                                      : ''}
+                                  </td>
+                                </tr>
+                              )}
                               {afternoonMax > 0 && p === morningMax && (
                                 <tr className="break-row">
                                   <td
@@ -338,61 +517,76 @@ export function TeachersView({
                                   </td>
                                 </tr>
                               )}
-                              <tr>
-                                <td className="time-col" style={{ padding: 4 }}>
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm"
-                                    style={{
-                                      width: '100%',
-                                      justifyContent: 'flex-start',
-                                      border: 'none',
-                                      background: 'transparent',
-                                      padding: '5px 6px',
-                                    }}
-                                    title="Alternar este tempo em todos os dias"
-                                    onClick={() => togglePeriod(selected, p)}
-                                  >
-                                    <span>{pInfo.label}</span>
-                                    {pInfo.start && (
-                                      <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-                                        {pInfo.start}
-                                      </span>
-                                    )}
-                                  </button>
-                                </td>
-                                {data.school.days.map((_, d) => {
-                                  const st = getTeacherAvailability(selected, d, p);
-                                  const label =
-                                    st === 'available'
-                                      ? 'Disponível'
-                                      : st === 'unavailable'
-                                        ? 'Indisponível'
-                                        : 'Evitar';
-                                  return (
-                                    <td
-                                      key={d}
-                                      style={{ padding: 4 }}
-                                      className={st === 'unavailable' ? 'unavail-bg' : undefined}
+                              {rows.map((row) => (
+                                <tr key={row.key}>
+                                  <td className="time-col" style={{ padding: 4 }}>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      style={{
+                                        width: '100%',
+                                        justifyContent: 'flex-start',
+                                        border: 'none',
+                                        background: 'transparent',
+                                        padding: '5px 6px',
+                                        flexDirection: 'column',
+                                        alignItems: 'flex-start',
+                                        gap: 2,
+                                      }}
+                                      title="Alternar este tempo em todos os dias"
+                                      onClick={() => togglePeriod(selected, p, row.segment)}
                                     >
-                                      <button
-                                        type="button"
-                                        className={`avail-btn st-${st}`}
-                                        onMouseDown={() => {
-                                          const nxt = nextStatus(st);
-                                          setPaintMode(nxt);
-                                          setCellStatus(selected, d, p, nxt);
-                                        }}
-                                        onMouseEnter={() => {
-                                          if (paintMode) setCellStatus(selected, d, p, paintMode);
-                                        }}
+                                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                        <span>{row.label}</span>
+                                        {row.tag && (
+                                          <span
+                                            className={`pill ${row.segment === 'Fundamental II' ? 'pill-success' : 'pill-brand'}`}
+                                            style={{ fontSize: 10, padding: '0 5px', lineHeight: '16px' }}
+                                          >
+                                            {row.tag}
+                                          </span>
+                                        )}
+                                      </span>
+                                      {row.start && (
+                                        <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11, fontWeight: 500 }}>
+                                          {row.end ? `${row.start}–${row.end}` : row.start}
+                                        </span>
+                                      )}
+                                    </button>
+                                  </td>
+                                  {data.school.days.map((_, d) => {
+                                    const st = getTeacherAvailability(selected, d, p, row.segment);
+                                    const label =
+                                      st === 'available'
+                                        ? 'Disponível'
+                                        : st === 'unavailable'
+                                          ? 'Indisponível'
+                                          : 'Evitar';
+                                    return (
+                                      <td
+                                        key={d}
+                                        style={{ padding: 4 }}
+                                        className={st === 'unavailable' ? 'unavail-bg' : undefined}
                                       >
-                                        {label}
-                                      </button>
-                                    </td>
-                                  );
-                                })}
-                              </tr>
+                                        <button
+                                          type="button"
+                                          className={`avail-btn st-${st}`}
+                                          onMouseDown={() => {
+                                            const nxt = nextStatus(st);
+                                            setPaintMode(nxt);
+                                            setCellStatus(selected, d, p, nxt, row.segment);
+                                          }}
+                                          onMouseEnter={() => {
+                                            if (paintMode) setCellStatus(selected, d, p, paintMode, row.segment);
+                                          }}
+                                        >
+                                          {label}
+                                        </button>
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              ))}
                             </Fragment>
                           );
                         })}

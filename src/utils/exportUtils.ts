@@ -3,6 +3,8 @@ import {
   getClassDailyPeriodsArray,
   getPeriodLabel,
   getSegmentSchedule,
+  getTeacherPeriodTimeLines,
+  getTeacherSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -83,11 +85,15 @@ export function exportTeachersCSV(data: TimetableData): void {
   const lines: string[] = [];
 
   for (const teacher of data.teachers) {
+    const teacherSegments = getTeacherSegments(data.classes, teacher.id);
     lines.push(csvCell(`PROFESSOR(A): ${teacher.name}`));
     lines.push(['Horário', ...data.school.days].map(csvCell).join(';'));
     for (let p = 0; p < totalPeriods; p++) {
-      const pInfo = getPeriodLabel(data.school, p);
-      const row = [`${pInfo.label}${pInfo.start ? ` (${pInfo.start}-${pInfo.end})` : ''}`];
+      const timeInfo = getTeacherPeriodTimeLines(data.school, p, teacherSegments);
+      const timeStr = timeInfo.entries
+        .map((e) => `${e.tag ? `${e.tag} ` : ''}${e.start}-${e.end}`)
+        .join(' / ');
+      const row = [`${timeInfo.label}${timeStr ? ` (${timeStr})` : ''}`];
       for (let d = 0; d < data.school.days.length; d++) {
         const matches: string[] = [];
         for (const cls of data.classes) {

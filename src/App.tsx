@@ -99,7 +99,19 @@ function normalizeData(raw: TimetableData): TimetableData {
     const avail = Array.from({ length: numDays }, (_, d) =>
       Array.from({ length: totalPeriods }, (_, p) => t.availability?.[d]?.[p] ?? 'available'),
     );
-    return { ...t, availability: avail };
+    let segmentAvailability: Teacher['segmentAvailability'];
+    if (t.segmentAvailability) {
+      segmentAvailability = {};
+      for (const seg of ['Fundamental II', 'Ensino Médio'] as const) {
+        const rawSeg = t.segmentAvailability[seg];
+        if (rawSeg) {
+          segmentAvailability[seg] = Array.from({ length: numDays }, (_, d) =>
+            Array.from({ length: totalPeriods }, (_, p) => rawSeg[d]?.[p] ?? avail[d][p]),
+          );
+        }
+      }
+    }
+    return { ...t, availability: avail, ...(segmentAvailability ? { segmentAvailability } : {}) };
   });
 
   const classes = raw.classes.map((c) => {

@@ -72,11 +72,93 @@ export function getTeacherAvailability(
   teacher: Teacher | undefined,
   dayIdx: number,
   periodIdx: number,
+  segment?: SegmentType,
 ): AvailabilityStatus {
-  if (!teacher || !teacher.availability) return 'available';
+  if (!teacher) return 'available';
+  if (segment) {
+    const segRow = teacher.segmentAvailability?.[segment]?.[dayIdx];
+    if (segRow && periodIdx < segRow.length && segRow[periodIdx]) {
+      return segRow[periodIdx];
+    }
+  }
+  if (!teacher.availability) return 'available';
   const row = teacher.availability[dayIdx];
   if (!row || periodIdx >= row.length) return 'available';
   return row[periodIdx] || 'available';
+}
+
+export function getTeacherSegments(classes: SchoolClass[], teacherId: string): SegmentType[] {
+  let hasFund = false;
+  let hasEM = false;
+  for (const cls of classes) {
+    for (const item of cls.curriculum) {
+      if (item.teacherId === teacherId && (Number(item.weeklyLessons) || 0) > 0) {
+        if (cls.segment === 'Fundamental II') hasFund = true;
+        else hasEM = true;
+      }
+    }
+  }
+  const segs: SegmentType[] = [];
+  if (hasFund) segs.push('Fundamental II');
+  if (hasEM) segs.push('Ensino Médio');
+  return segs;
+}
+
+export function doSegmentPeriodTimesDiffer(school: SchoolConfig, periodIdx: number): boolean {
+  if (periodIdx >= school.maxPeriods) return false;
+  const fundP = getPeriodLabel(school, periodIdx, 'Fundamental II');
+  const emP = getPeriodLabel(school, periodIdx, 'Ensino Médio');
+  return fundP.start !== emP.start || fundP.end !== emP.end;
+}
+
+export interface PeriodTimeEntry {
+  segment?: SegmentType;
+  tag?: string;
+  start: string;
+  end: string;
+}
+
+export function getTeacherPeriodTimeLines(
+  school: SchoolConfig,
+  periodIdx: number,
+  segments: SegmentType[],
+): { label: string; entries: PeriodTimeEntry[] } {
+  if (periodIdx >= school.maxPeriods) {
+    const aft = getPeriodLabel(school, periodIdx);
+    return {
+      label: aft.label,
+      entries: aft.start ? [{ start: aft.start, end: aft.end }] : [],
+    };
+  }
+
+  if (segments.length === 1) {
+    const seg = segments[0];
+    const pInfo = getPeriodLabel(school, periodIdx, seg);
+    return {
+      label: pInfo.label,
+      entries: pInfo.start ? [{ segment: seg, start: pInfo.start, end: pInfo.end }] : [],
+    };
+  }
+
+  const fundP = getPeriodLabel(school, periodIdx, 'Fundamental II');
+  const emP = getPeriodLabel(school, periodIdx, 'Ensino Médio');
+  if (fundP.start === emP.start && fundP.end === emP.end) {
+    return {
+      label: emP.label || fundP.label,
+      entries: emP.start ? [{ start: emP.start, end: emP.end }] : [],
+    };
+  }
+
+  const entries: PeriodTimeEntry[] = [
+    { segment: 'Ensino Médio', tag: 'EM', start: emP.start, end: emP.end },
+    { segment: 'Fundamental II', tag: 'Fund. II', start: fundP.start, end: fundP.end },
+  ];
+  entries.sort((a, b) => a.start.localeCompare(b.start));
+
+  return {
+    label: emP.label || fundP.label,
+    entries,
+  };
 }
 
 export function getClassDayPeriods(
@@ -201,11 +283,12 @@ export function validateInputs(data: TimetableData): ValidationResult {
 
   const teacherLoad = new Map<string, number>();
   const teacherActiveSlots = new Map<string, number>();
-  // Track which (d, p) slots are actually active in at least one class assigned to teacher
-  const teacherSlotMask = new Map<string, boolean[][]>();
+  // Track which (d, p) slots are active per segment (bit 1 = Fund II, bit 2 = EM) for each teacher
+  const teacherSlotSegMask = new Map<string, Uint8Array[]>();
 
   for (const cls of data.classes) {
     const clsCapacity = getClassWeeklyCapacity(cls, numDays, morningMax, afternoonMax);
+    const segBit = cls.segment === 'Fundamental II' ? 1 : 2;
     let clsTotal = 0;
 
     for (const item of cls.curriculum) {
@@ -224,10 +307,10 @@ export function validateInputs(data: TimetableData): ValidationResult {
       const teacher = teacherMap.get(item.teacherId)!;
       teacherLoad.set(teacher.id, (teacherLoad.get(teacher.id) ?? 0) + weekly);
 
-      let mask = teacherSlotMask.get(teacher.id);
+      let mask = teacherSlotSegMask.get(teacher.id);
       if (!mask) {
-        mask = Array.from({ length: numDays }, () => new Array<boolean>(totalPeriods).fill(false));
-        teacherSlotMask.set(teacher.id, mask);
+        mask = Array.from({ length: numDays }, () => new Uint8Array(totalPeriods));
+        teacherSlotSegMask.set(teacher.id, mask);
       }
 
       let maxPossibleInClass = 0;
@@ -235,8 +318,8 @@ export function validateInputs(data: TimetableData): ValidationResult {
         let dayAvail = 0;
         for (let p = 0; p < totalPeriods; p++) {
           if (!isClassSlotActive(cls, d, p, morningMax, afternoonMax)) continue;
-          mask[d][p] = true;
-          if (getTeacherAvailability(teacher, d, p) !== 'unavailable') dayAvail++;
+          mask[d][p] |= segBit;
+          if (getTeacherAvailability(teacher, d, p, cls.segment) !== 'unavailable') dayAvail++;
         }
         if (dayAvail > 0) maxPossibleInClass += Math.min(dayAvail, maxPerDay);
       }
@@ -261,12 +344,15 @@ export function validateInputs(data: TimetableData): ValidationResult {
 
   for (const teacher of data.teachers) {
     const load = teacherLoad.get(teacher.id) ?? 0;
-    const mask = teacherSlotMask.get(teacher.id);
+    const mask = teacherSlotSegMask.get(teacher.id);
     let availCount = 0;
     for (let d = 0; d < numDays; d++) {
       for (let p = 0; p < totalPeriods; p++) {
-        if (mask && !mask[d][p]) continue;
-        if (getTeacherAvailability(teacher, d, p) !== 'unavailable') availCount++;
+        const bits = mask ? mask[d][p] : 3;
+        if (bits === 0) continue;
+        const okFund = (bits & 1) !== 0 && getTeacherAvailability(teacher, d, p, 'Fundamental II') !== 'unavailable';
+        const okEM = (bits & 2) !== 0 && getTeacherAvailability(teacher, d, p, 'Ensino Médio') !== 'unavailable';
+        if (okFund || okEM) availCount++;
       }
     }
     teacherActiveSlots.set(teacher.id, availCount);
@@ -275,7 +361,7 @@ export function validateInputs(data: TimetableData): ValidationResult {
       errors.push(
         `${teacher.name} tem ${load} aulas atribuídas, mas apenas ${availCount} horário(s) disponível(is) nos turnos das suas turmas.`,
       );
-    } else if (load > 0 && availCount - load <= 1 && load >= 6) {
+    } else if (availCount - load <= 1 && load >= 6) {
       warnings.push(
         `${teacher.name} tem folga muito apertada (${load} aulas para ${availCount} horários disponíveis).`,
       );
@@ -380,7 +466,7 @@ export function evaluateSchedule(
         const teacher = teacherMap.get(cell.teacherId);
         if (teacher) {
           teacherOcc.get(teacher.id)?.[d][p].push(cls.id);
-          const av = getTeacherAvailability(teacher, d, p);
+          const av = getTeacherAvailability(teacher, d, p, cls.segment);
           if (av === 'unavailable') {
             const pLbl = getPeriodLabel(data.school, p, cls.segment).label;
             hardConflicts.push({
@@ -560,6 +646,7 @@ interface InternalCurrItem {
   origId: string;
   classIdx: number;
   classId: string;
+  segIdx: 0 | 1; // 0 = Fundamental II, 1 = Ensino Médio
   subjectId: string;
   teacherIdx: number;
   teacherId: string;
@@ -640,26 +727,37 @@ export function createTimetableSolverSession(
     return slots;
   });
 
-  const teacherAvail: Uint8Array[][] = teachers.map((t) =>
-    Array.from({ length: numDays }, (_, d) => {
-      const row = new Uint8Array(totalPeriods);
-      for (let p = 0; p < totalPeriods; p++) {
-        const st = getTeacherAvailability(t, d, p);
-        row[p] = st === 'unavailable' ? 0 : st === 'prefer_not' ? 2 : 1;
-      }
-      return row;
-    }),
+  const classSegIdx = new Uint8Array(numClasses);
+  for (let cIdx = 0; cIdx < numClasses; cIdx++) {
+    classSegIdx[cIdx] = classes[cIdx].segment === 'Fundamental II' ? 0 : 1;
+  }
+
+  const SEG_LIST: [SegmentType, SegmentType] = ['Fundamental II', 'Ensino Médio'];
+  const teacherAvail: Uint8Array[][][] = teachers.map((t) =>
+    SEG_LIST.map((seg) =>
+      Array.from({ length: numDays }, (_, d) => {
+        const row = new Uint8Array(totalPeriods);
+        for (let p = 0; p < totalPeriods; p++) {
+          const st = getTeacherAvailability(t, d, p, seg);
+          row[p] = st === 'unavailable' ? 0 : st === 'prefer_not' ? 2 : 1;
+        }
+        return row;
+      }),
+    ),
   );
 
   const currItems: InternalCurrItem[] = [];
   const currIdxById = new Map<string, number>();
+  const teacherSegMask = new Uint8Array(numTeachers);
   for (let cIdx = 0; cIdx < numClasses; cIdx++) {
     const cls = classes[cIdx];
+    const segIdx: 0 | 1 = cls.segment === 'Fundamental II' ? 0 : 1;
     for (const item of cls.curriculum) {
       const weekly = Number(item.weeklyLessons) || 0;
       if (weekly <= 0) continue;
       const tIdx = teacherIdxById.get(item.teacherId);
       if (tIdx === undefined) continue;
+      teacherSegMask[tIdx] |= segIdx === 0 ? 1 : 2;
       const id = currItems.length;
       currIdxById.set(item.id, id);
       currItems.push({
@@ -667,6 +765,7 @@ export function createTimetableSolverSession(
         origId: item.id,
         classIdx: cIdx,
         classId: cls.id,
+        segIdx,
         subjectId: item.subjectId,
         teacherIdx: tIdx,
         teacherId: item.teacherId,
@@ -701,7 +800,7 @@ export function createTimetableSolverSession(
             }
             if (currIdx !== undefined) {
               const ci = currItems[currIdx];
-              if (teacherAvail[ci.teacherIdx][d][p] !== 0 && lockedCountByCurr[currIdx] < ci.weeklyLessons) {
+              if (teacherAvail[ci.teacherIdx][ci.segIdx][d][p] !== 0 && lockedCountByCurr[currIdx] < ci.weeklyLessons) {
                 lockedCells.push({ cIdx, d, p, currIdx });
                 lockedCountByCurr[currIdx]++;
               }
@@ -716,10 +815,13 @@ export function createTimetableSolverSession(
   const teacherTotalAvail = new Int16Array(numTeachers);
   for (const ci of currItems) teacherTotalLoad[ci.teacherIdx] += ci.weeklyLessons;
   for (let t = 0; t < numTeachers; t++) {
+    const bits = teacherSegMask[t] || 3;
     let av = 0;
     for (let d = 0; d < numDays; d++) {
       for (let p = 0; p < totalPeriods; p++) {
-        if (teacherAvail[t][d][p] !== 0) av++;
+        const ok0 = (bits & 1) !== 0 && teacherAvail[t][0][d][p] !== 0;
+        const ok1 = (bits & 2) !== 0 && teacherAvail[t][1][d][p] !== 0;
+        if (ok0 || ok1) av++;
       }
     }
     teacherTotalAvail[t] = av;
@@ -781,7 +883,7 @@ export function createTimetableSolverSession(
     const slot = d * totalPeriods + p;
     if (classSlotActive[ci.classIdx][slot] !== 1) return false;
     if (state.grid[ci.classIdx][slot] !== -1) return false;
-    if (teacherAvail[ci.teacherIdx][d][p] === 0) return false;
+    if (teacherAvail[ci.teacherIdx][ci.segIdx][d][p] === 0) return false;
     if (state.teacherBusy[ci.teacherIdx][slot] !== -1) return false;
     if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) return false;
     return true;
@@ -790,7 +892,7 @@ export function createTimetableSolverSession(
   // Evaluate teacher gaps per shift (morning and afternoon separately!)
   function evalTeacherCost(state: SolverState, tIdx: number): number {
     const busy = state.teacherBusy[tIdx];
-    const avail = teacherAvail[tIdx];
+    const availBySeg = teacherAvail[tIdx];
     let cost = 0;
     for (let d = 0; d < numDays; d++) {
       const base = d * totalPeriods;
@@ -799,11 +901,12 @@ export function createTimetableSolverSession(
       let mLast = -1;
       let mCnt = 0;
       for (let p = 0; p < morningMax; p++) {
-        if (busy[base + p] !== -1) {
+        const c = busy[base + p];
+        if (c !== -1) {
           if (mFirst === -1) mFirst = p;
           mLast = p;
           mCnt++;
-          if (avail[d][p] === 2) cost += weights.preferNot;
+          if (availBySeg[classSegIdx[c]][d][p] === 2) cost += weights.preferNot;
         }
       }
       if (mFirst !== -1) cost += (mLast - mFirst + 1 - mCnt) * weights.teacherGap;
@@ -814,11 +917,12 @@ export function createTimetableSolverSession(
         let aLast = -1;
         let aCnt = 0;
         for (let p = morningMax; p < totalPeriods; p++) {
-          if (busy[base + p] !== -1) {
+          const c = busy[base + p];
+          if (c !== -1) {
             if (aFirst === -1) aFirst = p;
             aLast = p;
             aCnt++;
-            if (avail[d][p] === 2) cost += weights.preferNot;
+            if (availBySeg[classSegIdx[c]][d][p] === 2) cost += weights.preferNot;
           }
         }
         if (aFirst !== -1) cost += (aLast - aFirst + 1 - aCnt) * weights.teacherGap;
@@ -942,7 +1046,7 @@ export function createTimetableSolverSession(
     let score = 0;
 
     for (let k = 0; k < size; k++) {
-      if (teacherAvail[tIdx][d][p + k] === 2) score += weights.preferNot * 1.5;
+      if (teacherAvail[tIdx][ci.segIdx][d][p + k] === 2) score += weights.preferNot * 1.5;
     }
     if (size === 2 && inMorning && breakAfter > 0 && p + 1 === breakAfter && !allowAcrossBreak) {
       score += weights.doubleAcrossBreak * 2;
@@ -1058,7 +1162,7 @@ export function createTimetableSolverSession(
 
       if (curr1 !== -1) {
         const ci1 = currItems[curr1];
-        if (teacherAvail[ci1.teacherIdx][d2][p2] === 0) return false;
+        if (teacherAvail[ci1.teacherIdx][ci1.segIdx][d2][p2] === 0) return false;
         const clashClass = state.teacherBusy[ci1.teacherIdx][s2];
         if (clashClass !== -1 && !kempeInChain[clashClass]) {
           kempeInChain[clashClass] = 1;
@@ -1067,7 +1171,7 @@ export function createTimetableSolverSession(
       }
       if (curr2 !== -1) {
         const ci2 = currItems[curr2];
-        if (teacherAvail[ci2.teacherIdx][d1][p1] === 0) return false;
+        if (teacherAvail[ci2.teacherIdx][ci2.segIdx][d1][p1] === 0) return false;
         const clashClass = state.teacherBusy[ci2.teacherIdx][s1];
         if (clashClass !== -1 && !kempeInChain[clashClass]) {
           kempeInChain[clashClass] = 1;
@@ -1139,7 +1243,7 @@ export function createTimetableSolverSession(
       const d = Math.floor(slot / totalPeriods);
       if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) continue;
       const p = slot % totalPeriods;
-      if (teacherAvail[tIdx][d][p] === 0) continue;
+      if (teacherAvail[tIdx][ci.segIdx][d][p] === 0) continue;
       cnt++;
     }
     return cnt;
@@ -1155,7 +1259,7 @@ export function createTimetableSolverSession(
       const d = Math.floor(slot / totalPeriods);
       const p = slot % totalPeriods;
       if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) continue;
-      if (teacherAvail[tIdx][d][p] === 0) continue;
+      if (teacherAvail[tIdx][ci.segIdx][d][p] === 0) continue;
       if (state.locked[cIdx][slot]) continue;
       candidates.push({ d, p, slot });
     }
@@ -1382,7 +1486,7 @@ export function createTimetableSolverSession(
         const d = Math.floor(slot / totalPeriods);
         if (state.dayCurrCount[currIdx * numDays + d] + 1 > ci.maxPerDay) continue;
         const p = slot % totalPeriods;
-        if (teacherAvail[tIdx][d][p] === 0) continue;
+        if (teacherAvail[tIdx][ci.segIdx][d][p] === 0) continue;
 
         const occA = state.grid[cIdx][slot];
         const c2 = state.teacherBusy[tIdx][slot];
@@ -1498,7 +1602,7 @@ export function createTimetableSolverSession(
         if (!canPlaceSingle(state, cid, d, p)) continue;
         // Light contention + soft score
         let sc = scoreSlotPlacement(state, cid, d, p, 1) * 0.15 + rng() * 4;
-        if (teacherAvail[ci.teacherIdx][d][p] === 2) sc += 3;
+        if (teacherAvail[ci.teacherIdx][ci.segIdx][d][p] === 2) sc += 3;
         if (sc < bestScore) {
           bestScore = sc;
           bestD = d;
@@ -1605,7 +1709,7 @@ export function createTimetableSolverSession(
       for (const slot of classValidSlots[targetCi.classIdx]) {
         const d = Math.floor(slot / totalPeriods);
         const p = slot % totalPeriods;
-        if (teacherAvail[targetCi.teacherIdx][d][p] !== 0) {
+        if (teacherAvail[targetCi.teacherIdx][targetCi.segIdx][d][p] !== 0) {
           addCand(targetCi.classIdx, slot);
           const busyClass = trial.teacherBusy[targetCi.teacherIdx][slot];
           if (busyClass !== -1 && busyClass !== targetCi.classIdx) {
@@ -1715,7 +1819,7 @@ export function createTimetableSolverSession(
             const s2 = s1 + 1;
             if (classSlotActive[cIdx][s1] !== 1 || classSlotActive[cIdx][s2] !== 1) continue;
             if (state.grid[cIdx][s1] !== -1 || state.grid[cIdx][s2] !== -1) continue;
-            if (teacherAvail[ci.teacherIdx][d][p] === 0 || teacherAvail[ci.teacherIdx][d][p + 1] === 0) continue;
+            if (teacherAvail[ci.teacherIdx][ci.segIdx][d][p] === 0 || teacherAvail[ci.teacherIdx][ci.segIdx][d][p + 1] === 0) continue;
             if (state.teacherBusy[ci.teacherIdx][s1] !== -1 || state.teacherBusy[ci.teacherIdx][s2] !== -1) continue;
             const sc = scoreSlotPlacement(state, ci.id, d, p, 2);
             if (sc < bestScore) {
@@ -1832,7 +1936,7 @@ export function createTimetableSolverSession(
               if (other === cid || remaining[other] <= 0) continue;
               const oCi = currItems[other];
               if (
-                teacherAvail[oCi.teacherIdx][d][p] !== 0 &&
+                teacherAvail[oCi.teacherIdx][oCi.segIdx][d][p] !== 0 &&
                 state.teacherBusy[oCi.teacherIdx][slot] === -1 &&
                 state.dayCurrCount[other * numDays + d] + 1 <= oCi.maxPerDay
               ) {
@@ -1848,12 +1952,13 @@ export function createTimetableSolverSession(
               if (
                 classSlotActive[oCi.classIdx][slot] === 1 &&
                 state.grid[oCi.classIdx][slot] === -1 &&
+                teacherAvail[oCi.teacherIdx][oCi.segIdx][d][p] !== 0 &&
                 state.dayCurrCount[other * numDays + d] + 1 <= oCi.maxPerDay
               ) {
                 sc += 1.5 + failWeights[other] * 0.08;
               }
             }
-            if (teacherAvail[ci.teacherIdx][d][p] === 2) sc += 0.6;
+            if (teacherAvail[ci.teacherIdx][ci.segIdx][d][p] === 2) sc += 0.6;
             sc += rng() * 1.4;
           } else {
             sc = scoreSlotPlacement(state, cid, d, p, 1) * 0.25 + rng() * 5;
@@ -2285,7 +2390,7 @@ export function checkManualSwap(
     const teacher = teacherMap.get(cell.teacherId);
     const pLbl = getPeriodLabel(data.school, targetPeriod, cls!.segment).label;
     if (teacher) {
-      const av = getTeacherAvailability(teacher, targetDay, targetPeriod);
+      const av = getTeacherAvailability(teacher, targetDay, targetPeriod, cls!.segment);
       if (av === 'unavailable') {
         hardReasons.push(
           `${teacher.name} está indisponível em ${data.school.days[targetDay]} (${pLbl}).`,

@@ -21,6 +21,8 @@ import {
   getPeriodLabel,
   getSegmentSchedule,
   getTeacherAvailability,
+  getTeacherPeriodTimeLines,
+  getTeacherSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -28,6 +30,7 @@ import type {
   GradeViewMode,
   ScheduleCell,
   ScheduleEvaluation,
+  SegmentType,
   SolverBottleneck,
   SolverProgress,
   TimetableData,
@@ -844,12 +847,17 @@ export function ScheduleView({
           const emBreak = getSegmentSchedule(data.school, 'Ensino Médio');
 
           const renderMasterRow = (p: number) => {
-            const pInfo = getPeriodLabel(data.school, p);
+            const timeInfo = getTeacherPeriodTimeLines(data.school, p, []);
             return (
               <tr>
                 <td className="time-col">
-                  <div className="time-label">{pInfo.label}</div>
-                  {pInfo.start && <div className="time-range mono">{pInfo.start}</div>}
+                  <div className="time-label">{timeInfo.label}</div>
+                  {timeInfo.entries.map((entry, idx) => (
+                    <div key={idx} className="time-range mono">
+                      {entry.tag ? `${entry.tag} ` : ''}
+                      {entry.start}
+                    </div>
+                  ))}
                 </td>
                 {data.classes.map((cls) => {
                   if (!isClassSlotActive(cls, selectedMasterDay, p, morningMax, afternoonMax)) {
@@ -1053,7 +1061,7 @@ function TeacherGridPanel({
   const totalPeriods = getTotalPeriods(data.school);
 
   const { occ, gapSet, totalLessons } = useMemo(() => {
-    const grid: { className: string; segment: string; cell: ScheduleCell }[][][] = Array.from(
+    const grid: { className: string; segment: SegmentType; cell: ScheduleCell }[][][] = Array.from(
       { length: numDays },
       () => Array.from({ length: totalPeriods }, () => []),
     );
@@ -1095,31 +1103,38 @@ function TeacherGridPanel({
     return { occ: grid, gapSet: gaps, totalLessons: count };
   }, [afternoonMax, data.classes, data.schedule, morningMax, numDays, teacher.id, totalPeriods]);
 
+  const teacherSegments = useMemo(
+    () => getTeacherSegments(data.classes, teacher.id),
+    [data.classes, teacher.id],
+  );
+  const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
+  const showEM = teacherSegments.length === 0 || teacherSegments.includes('Ensino Médio');
   const fundBreak = getSegmentSchedule(data.school, 'Fundamental II');
   const emBreak = getSegmentSchedule(data.school, 'Ensino Médio');
 
   const renderTeacherRow = (p: number) => {
-    const pInfo = getPeriodLabel(data.school, p);
+    const timeInfo = getTeacherPeriodTimeLines(data.school, p, teacherSegments);
     return (
       <tr>
         <td className="time-col">
-          <div className="time-label">{pInfo.label}</div>
-          {pInfo.start && (
-            <div className="time-range mono">
-              {pInfo.start}–{pInfo.end}
+          <div className="time-label">{timeInfo.label}</div>
+          {timeInfo.entries.map((entry, idx) => (
+            <div key={idx} className="time-range mono">
+              {entry.tag ? `${entry.tag} ` : ''}
+              {entry.start}–{entry.end}
             </div>
-          )}
+          ))}
         </td>
         {data.school.days.map((_, d) => {
           const items = occ[d][p];
-          const av = getTeacherAvailability(teacher, d, p);
           const isGap = gapSet.has(`${d}_${p}`);
 
           if (items.length > 0) {
             return (
               <td key={d} className="slot-cell">
-                {items.map(({ className, cell }, idx) => {
+                {items.map(({ className, segment, cell }, idx) => {
                   const subj = subjMap.get(cell.subjectId);
+                  const cellAv = getTeacherAvailability(teacher, d, p, segment);
                   return (
                     <div
                       key={idx}
@@ -1132,7 +1147,7 @@ function TeacherGridPanel({
                     >
                       <div className="lesson-card-top">
                         <span className="lesson-subject">{className}</span>
-                        {av === 'prefer_not' && (
+                        {cellAv === 'prefer_not' && (
                           <span className="pill pill-warning" style={{ fontSize: 10.5, padding: '1px 6px' }}>
                             Evitar
                           </span>
@@ -1156,7 +1171,15 @@ function TeacherGridPanel({
             );
           }
 
-          if (av === 'unavailable') {
+          const checkSegs: SegmentType[] =
+            teacherSegments.length > 0 ? teacherSegments : ['Fundamental II', 'Ensino Médio'];
+          const segStatuses = checkSegs.map((seg) => ({
+            seg,
+            st: getTeacherAvailability(teacher, d, p, seg),
+          }));
+          const allUnavail = segStatuses.every((x) => x.st === 'unavailable');
+
+          if (allUnavail) {
             return (
               <td key={d} className="slot-cell unavail-bg">
                 <div
@@ -1175,10 +1198,19 @@ function TeacherGridPanel({
             );
           }
 
+          const availSegs = segStatuses.filter((x) => x.st !== 'unavailable');
+          const allPreferNot = availSegs.every((x) => x.st === 'prefer_not');
+          const partialLabel =
+            checkSegs.length > 1 && availSegs.length === 1
+              ? `Livre (${availSegs[0].seg === 'Fundamental II' ? 'Fund. II' : 'EM'})`
+              : allPreferNot
+                ? 'Livre (evitar)'
+                : 'Livre';
+
           return (
             <td key={d} className="slot-cell">
               <div className="empty-slot" style={{ height: 54, cursor: 'default', opacity: 0.65 }}>
-                {av === 'prefer_not' ? 'Livre (evitar)' : 'Livre'}
+                {partialLabel}
               </div>
             </td>
           );
@@ -1221,20 +1253,26 @@ function TeacherGridPanel({
           <tbody>
             {Array.from({ length: morningMax }, (_, p) => (
               <Fragment key={`tm_${p}`}>
-                {p === fundBreak.breakAfterPeriod && (
+                {showFund && fundBreak.breakAfterPeriod > 0 && p === fundBreak.breakAfterPeriod && (
                   <tr className="break-row">
                     <td colSpan={numDays + 1}>
-                      Intervalo Fund. II ({fundBreak.breakStart}–{fundBreak.breakEnd}) • EM segue na 3ª aula ({emBreak.periods[2]?.start}–{emBreak.periods[2]?.end})
+                      Intervalo Fund. II ({fundBreak.breakStart}–{fundBreak.breakEnd})
+                      {showEM && emBreak.breakAfterPeriod !== fundBreak.breakAfterPeriod
+                        ? ` • EM segue na ${p + 1}ª aula (${emBreak.periods[p]?.start}–${emBreak.periods[p]?.end})`
+                        : ''}
                     </td>
                   </tr>
                 )}
-                {p === emBreak.breakAfterPeriod && emBreak.breakAfterPeriod !== fundBreak.breakAfterPeriod && (
-                  <tr className="break-row">
-                    <td colSpan={numDays + 1}>
-                      Intervalo Ensino Médio ({emBreak.breakStart}–{emBreak.breakEnd} • {emBreak.breakDurationMinutes} min)
-                    </td>
-                  </tr>
-                )}
+                {showEM &&
+                  emBreak.breakAfterPeriod > 0 &&
+                  p === emBreak.breakAfterPeriod &&
+                  (!showFund || emBreak.breakAfterPeriod !== fundBreak.breakAfterPeriod) && (
+                    <tr className="break-row">
+                      <td colSpan={numDays + 1}>
+                        Intervalo Ensino Médio ({emBreak.breakStart}–{emBreak.breakEnd} • {emBreak.breakDurationMinutes} min)
+                      </td>
+                    </tr>
+                  )}
                 {renderTeacherRow(p)}
               </Fragment>
             ))}

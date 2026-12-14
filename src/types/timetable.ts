@@ -58,6 +58,7 @@ export interface Teacher {
   subjectIds: string[];
   maxWeeklyLessons: number;
   availability: AvailabilityStatus[][];
+  segmentAvailability?: Partial<Record<SegmentType, AvailabilityStatus[][]>>;
 }
 
 export interface CurriculumItem {

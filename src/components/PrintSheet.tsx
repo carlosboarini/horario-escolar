@@ -4,6 +4,8 @@ import {
   getClassDailyPeriodsArray,
   getPeriodLabel,
   getSegmentSchedule,
+  getTeacherPeriodTimeLines,
+  getTeacherSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -131,20 +133,24 @@ export function PrintSheet({
   };
 
   const renderTeacherPage = (teacher: TimetableData['teachers'][number]) => {
+    const teacherSegments = getTeacherSegments(data.classes, teacher.id);
+    const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
+    const showEM = teacherSegments.length === 0 || teacherSegments.includes('Ensino Médio');
     const fundBreak = getSegmentSchedule(data.school, 'Fundamental II');
     const emBreak = getSegmentSchedule(data.school, 'Ensino Médio');
 
     const renderRow = (p: number) => {
-      const pInfo = getPeriodLabel(data.school, p);
+      const timeInfo = getTeacherPeriodTimeLines(data.school, p, teacherSegments);
       return (
         <tr>
           <td>
-            <strong>{pInfo.label}</strong>
-            {pInfo.start && (
-              <div style={{ color: '#64748b' }}>
-                {pInfo.start}–{pInfo.end}
+            <strong>{timeInfo.label}</strong>
+            {timeInfo.entries.map((entry, idx) => (
+              <div key={idx} style={{ color: '#64748b', fontSize: 10.5 }}>
+                {entry.tag ? `${entry.tag}: ` : ''}
+                {entry.start}–{entry.end}
               </div>
-            )}
+            ))}
           </td>
           {data.school.days.map((_, d) => {
             const matches = data.classes
@@ -179,7 +185,7 @@ export function PrintSheet({
         <table className="print-table">
           <thead>
             <tr>
-              <th style={{ width: 112 }}>Horário</th>
+              <th style={{ width: 126 }}>Horário</th>
               {data.school.days.map((d) => (
                 <th key={d}>{d}</th>
               ))}
@@ -188,20 +194,23 @@ export function PrintSheet({
           <tbody>
             {Array.from({ length: totalPeriods }, (_, p) => (
               <Fragment key={`pt_${p}`}>
-                {p === fundBreak.breakAfterPeriod && (
+                {showFund && fundBreak.breakAfterPeriod > 0 && p === fundBreak.breakAfterPeriod && (
                   <tr>
                     <td colSpan={data.school.days.length + 1} style={{ textAlign: 'center', fontWeight: 700, background: '#f8fafc' }}>
                       INTERVALO FUND. II ({fundBreak.breakStart}–{fundBreak.breakEnd})
                     </td>
                   </tr>
                 )}
-                {p === emBreak.breakAfterPeriod && emBreak.breakAfterPeriod !== fundBreak.breakAfterPeriod && (
-                  <tr>
-                    <td colSpan={data.school.days.length + 1} style={{ textAlign: 'center', fontWeight: 700, background: '#f8fafc' }}>
-                      INTERVALO ENSINO MÉDIO ({emBreak.breakStart}–{emBreak.breakEnd})
-                    </td>
-                  </tr>
-                )}
+                {showEM &&
+                  emBreak.breakAfterPeriod > 0 &&
+                  p === emBreak.breakAfterPeriod &&
+                  (!showFund || emBreak.breakAfterPeriod !== fundBreak.breakAfterPeriod) && (
+                    <tr>
+                      <td colSpan={data.school.days.length + 1} style={{ textAlign: 'center', fontWeight: 700, background: '#f8fafc' }}>
+                        INTERVALO ENSINO MÉDIO ({emBreak.breakStart}–{emBreak.breakEnd})
+                      </td>
+                    </tr>
+                  )}
                 {p === morningMax && (
                   <tr>
                     <td colSpan={data.school.days.length + 1} style={{ textAlign: 'center', fontWeight: 700, background: '#eff6ff', color: '#1d4ed8' }}>
