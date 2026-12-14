@@ -59,6 +59,8 @@ interface ScheduleViewProps {
   onChangeKeepLocked: (v: boolean) => void;
   untilZeroUnplaced: boolean;
   onChangeUntilZeroUnplaced: (v: boolean) => void;
+  untilZeroGaps: boolean;
+  onChangeUntilZeroGaps: (v: boolean) => void;
   maxSearchSeconds: number;
   onChangeMaxSearchSeconds: (sec: number) => void;
   solverProgress: SolverProgress | null;
@@ -114,6 +116,8 @@ export function ScheduleView({
   onChangeKeepLocked,
   untilZeroUnplaced,
   onChangeUntilZeroUnplaced,
+  untilZeroGaps,
+  onChangeUntilZeroGaps,
   maxSearchSeconds,
   onChangeMaxSearchSeconds,
   solverProgress,
@@ -473,8 +477,10 @@ export function ScheduleView({
               <Loader2 size={17} className="spin" color="var(--brand)" />
               <strong>
                 {solverProgress.phase === 'optimizing'
-                  ? 'Fase 2: Otimizando janelas e geminadas...'
-                  : 'Fase 1: Buscando grade com 0 aulas não alocadas...'}
+                  ? 'Fase 3: Polindo aulas geminadas e preferências...'
+                  : solverProgress.phase === 'gaps'
+                    ? 'Fase 2: Zerando janelas dos professores...'
+                    : 'Fase 1: Buscando grade com 0 aulas não alocadas...'}
               </strong>
               <span className="pill pill-brand tabular">
                 Tentativa #{solverProgress.attempt}
@@ -488,6 +494,17 @@ export function ScheduleView({
                   ? '0 pendentes!'
                   : `Menor pendente: ${solverProgress.bestUnplaced} aula(s)`}
               </span>
+              {solverProgress.bestGaps !== null && (
+                <span
+                  className={`pill tabular ${
+                    solverProgress.bestGaps === 0 ? 'pill-success' : 'pill-warning'
+                  }`}
+                >
+                  {solverProgress.bestGaps === 0
+                    ? '0 janelas!'
+                    : `Menor janelas: ${solverProgress.bestGaps}`}
+                </span>
+              )}
               <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {(solverProgress.elapsedMs / 1000).toFixed(1)}s
                 {solverProgress.maxTimeMs > 0
@@ -497,7 +514,7 @@ export function ScheduleView({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              {solverProgress.phase === 'feasibility' && (
+              {solverProgress.phase !== 'optimizing' && (
                 <button type="button" className="btn btn-sm" onClick={onStopAndApply}>
                   <Square size={12} /> Parar e usar melhor
                 </button>
@@ -513,7 +530,7 @@ export function ScheduleView({
           </div>
 
           <div className="solver-progress-track">
-            {solverProgress.phase === 'feasibility' && solverProgress.maxTimeMs > 0 ? (
+            {solverProgress.phase !== 'optimizing' && solverProgress.maxTimeMs > 0 ? (
               <div
                 className="solver-progress-fill"
                 style={{
@@ -585,14 +602,35 @@ export function ScheduleView({
               Buscar 0 não alocadas
             </label>
 
-            {untilZeroUnplaced && (
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12.5,
+                color: 'var(--text-secondary)',
+                cursor: 'pointer',
+              }}
+              title="Continua tentando automaticamente até zerar todas as janelas dos professores (e impede que o polimento final crie janelas)."
+            >
+              <input
+                type="checkbox"
+                checked={untilZeroGaps}
+                onChange={(e) => onChangeUntilZeroGaps(e.target.checked)}
+                disabled={Boolean(solverProgress)}
+                style={{ accentColor: 'var(--brand)', cursor: 'pointer' }}
+              />
+              Buscar 0 janelas
+            </label>
+
+            {(untilZeroUnplaced || untilZeroGaps) && (
               <select
                 className="select select-compact"
                 aria-label="Limite de tempo da busca"
                 value={maxSearchSeconds}
                 disabled={Boolean(solverProgress)}
                 onChange={(e) => onChangeMaxSearchSeconds(Number(e.target.value))}
-                title="Tempo máximo tentando zerar aulas não alocadas"
+                title="Tempo máximo tentando zerar aulas não alocadas e janelas"
               >
                 <option value={15}>Limite: 15s</option>
                 <option value={30}>Limite: 30s</option>

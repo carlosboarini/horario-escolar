@@ -200,6 +200,7 @@ export default function App() {
   const [selectedMasterDay, setSelectedMasterDay] = useState<number>(0);
   const [keepLocked, setKeepLocked] = useState<boolean>(true);
   const [untilZeroUnplaced, setUntilZeroUnplaced] = useState<boolean>(true);
+  const [untilZeroGaps, setUntilZeroGaps] = useState<boolean>(true);
   const [maxSearchSeconds, setMaxSearchSeconds] = useState<number>(30);
   const [solverProgress, setSolverProgress] = useState<SolverProgress | null>(null);
   const [lastBottlenecks, setLastBottlenecks] = useState<SolverBottleneck[]>([]);
@@ -299,19 +300,24 @@ export default function App() {
       const attTxt = res.attempts && res.attempts > 1 ? ` em ${res.attempts} tentativas` : '';
       const timeTxt =
         res.elapsedMs >= 1000 ? `${(res.elapsedMs / 1000).toFixed(1)} s` : `${res.elapsedMs} ms`;
-      if (res.unplaced.length === 0 && ev.hardConflicts.length === 0) {
+      if (res.unplaced.length === 0 && ev.hardConflicts.length === 0 && ev.totalTeacherGaps === 0) {
         showToast(
-          `Grade 100% alocada (${timeTxt}${attTxt}) — ${ev.totalLessonsPlaced}/${ev.totalLessonsExpected} aulas, ${ev.totalTeacherGaps} janela(s), ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
+          `Grade perfeita (${timeTxt}${attTxt}) — ${ev.totalLessonsPlaced}/${ev.totalLessonsExpected} aulas, 0 janelas, ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
           'success',
+        );
+      } else if (res.unplaced.length === 0 && ev.hardConflicts.length === 0) {
+        showToast(
+          `Grade 100% alocada (${timeTxt}${attTxt}) — ${ev.totalTeacherGaps} janela(s) restante(s), ${ev.satisfiedDoubles}/${ev.desiredDoubles} geminadas.`,
+          untilZeroGaps ? 'warning' : 'success',
         );
       } else {
         showToast(
-          `Melhor grade aplicada (${timeTxt}${attTxt}) — ${res.unplaced.length} aula(s) não alocada(s). Veja os gargalos abaixo da grade.`,
+          `Melhor grade aplicada (${timeTxt}${attTxt}) — ${res.unplaced.length} aula(s) não alocada(s), ${ev.totalTeacherGaps} janela(s). Veja os gargalos abaixo da grade.`,
           'warning',
         );
       }
     },
-    [pushUndo, showToast],
+    [pushUndo, showToast, untilZeroGaps],
   );
 
   const handleStopAndApply = useCallback(() => {
@@ -337,12 +343,14 @@ export default function App() {
       return;
     }
 
+    const useBudget = untilZeroUnplaced || untilZeroGaps;
     const options: GenerationOptions = {
       keepLocked,
       restarts: 10,
       saIterations: 36000,
       untilZeroUnplaced,
-      maxTimeMs: untilZeroUnplaced ? maxSearchSeconds * 1000 : 0,
+      untilZeroGaps,
+      maxTimeMs: useBudget ? maxSearchSeconds * 1000 : 0,
     };
 
     const snapshotData = data;
@@ -386,7 +394,7 @@ export default function App() {
       showToast('Falha no worker de geração. Executando modo direto...', 'warning');
       const res = generateTimetable(snapshotData, {
         ...options,
-        maxTimeMs: untilZeroUnplaced ? Math.min(options.maxTimeMs || 8000, 8000) : 0,
+        maxTimeMs: useBudget ? Math.min(options.maxTimeMs || 8000, 8000) : 0,
       });
       applyGenerationResult(snapshotData, res);
     };
@@ -396,6 +404,8 @@ export default function App() {
       attempt: 0,
       bestUnplaced: snapshotData.unplaced.length,
       currentUnplaced: 0,
+      bestGaps: null,
+      currentGaps: null,
       elapsedMs: 0,
       maxTimeMs: options.maxTimeMs ?? 0,
       bottlenecks: [],
@@ -705,6 +715,8 @@ export default function App() {
                 onChangeKeepLocked={setKeepLocked}
                 untilZeroUnplaced={untilZeroUnplaced}
                 onChangeUntilZeroUnplaced={setUntilZeroUnplaced}
+                untilZeroGaps={untilZeroGaps}
+                onChangeUntilZeroGaps={setUntilZeroGaps}
                 maxSearchSeconds={maxSearchSeconds}
                 onChangeMaxSearchSeconds={setMaxSearchSeconds}
                 solverProgress={solverProgress}

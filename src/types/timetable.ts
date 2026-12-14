@@ -158,10 +158,12 @@ export interface SolverBottleneck {
 }
 
 export interface SolverProgress {
-  phase: 'feasibility' | 'optimizing';
+  phase: 'feasibility' | 'gaps' | 'optimizing';
   attempt: number;
   bestUnplaced: number;
   currentUnplaced: number;
+  bestGaps: number | null;
+  currentGaps: number | null;
   elapsedMs: number;
   maxTimeMs: number;
   bottlenecks: SolverBottleneck[];
@@ -173,6 +175,7 @@ export interface GenerationOptions {
   saIterations?: number;
   seed?: number;
   untilZeroUnplaced?: boolean;
+  untilZeroGaps?: boolean;
   maxTimeMs?: number;
   maxAttempts?: number;
 }

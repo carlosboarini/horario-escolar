@@ -667,11 +667,14 @@ export interface TimetableSolverSession {
     attempt: number;
     currentUnplaced: number;
     bestUnplaced: number;
+    currentGaps: number | null;
+    bestGaps: number | null;
     done: boolean;
   };
-  getProgress(phase?: 'feasibility' | 'optimizing'): SolverProgress;
+  getProgress(phase?: 'feasibility' | 'gaps' | 'optimizing'): SolverProgress;
   finalize(stoppedEarly?: boolean): GenerationResult;
   getBestUnplaced(): number;
+  getBestGaps(): number | null;
   getAttempt(): number;
 }
 
@@ -682,9 +685,10 @@ export function createTimetableSolverSession(
   const startTime = Date.now();
   const keepLocked = options.keepLocked !== false;
   const untilZeroUnplaced = options.untilZeroUnplaced !== false;
+  const untilZeroGaps = options.untilZeroGaps !== false;
   const restarts = options.restarts ?? 10;
   const saIterations = options.saIterations ?? 36000;
-  const maxTimeMs = options.maxTimeMs ?? (untilZeroUnplaced ? 30000 : 0);
+  const maxTimeMs = options.maxTimeMs ?? (untilZeroUnplaced || untilZeroGaps ? 30000 : 0);
   const maxAttempts = options.maxAttempts ?? 0;
   const seed = options.seed ?? Math.floor(Math.random() * 1e9);
   const rng = createRng(seed);
@@ -889,8 +893,48 @@ export function createTimetableSolverSession(
     return true;
   }
 
+  function countTeacherGaps(state: SolverState, tIdx: number): number {
+    const busy = state.teacherBusy[tIdx];
+    let gaps = 0;
+    for (let d = 0; d < numDays; d++) {
+      const base = d * totalPeriods;
+      let mFirst = -1;
+      let mLast = -1;
+      let mCnt = 0;
+      for (let p = 0; p < morningMax; p++) {
+        if (busy[base + p] !== -1) {
+          if (mFirst === -1) mFirst = p;
+          mLast = p;
+          mCnt++;
+        }
+      }
+      if (mFirst !== -1) gaps += mLast - mFirst + 1 - mCnt;
+
+      if (afternoonMax > 0) {
+        let aFirst = -1;
+        let aLast = -1;
+        let aCnt = 0;
+        for (let p = morningMax; p < totalPeriods; p++) {
+          if (busy[base + p] !== -1) {
+            if (aFirst === -1) aFirst = p;
+            aLast = p;
+            aCnt++;
+          }
+        }
+        if (aFirst !== -1) gaps += aLast - aFirst + 1 - aCnt;
+      }
+    }
+    return gaps;
+  }
+
+  function countTotalTeacherGaps(state: SolverState): number {
+    let total = 0;
+    for (let t = 0; t < numTeachers; t++) total += countTeacherGaps(state, t);
+    return total;
+  }
+
   // Evaluate teacher gaps per shift (morning and afternoon separately!)
-  function evalTeacherCost(state: SolverState, tIdx: number): number {
+  function evalTeacherCost(state: SolverState, tIdx: number, gapWeight = weights.teacherGap): number {
     const busy = state.teacherBusy[tIdx];
     const availBySeg = teacherAvail[tIdx];
     let cost = 0;
@@ -909,7 +953,7 @@ export function createTimetableSolverSession(
           if (availBySeg[classSegIdx[c]][d][p] === 2) cost += weights.preferNot;
         }
       }
-      if (mFirst !== -1) cost += (mLast - mFirst + 1 - mCnt) * weights.teacherGap;
+      if (mFirst !== -1) cost += (mLast - mFirst + 1 - mCnt) * gapWeight;
 
       // Afternoon shift
       if (afternoonMax > 0) {
@@ -925,7 +969,7 @@ export function createTimetableSolverSession(
             if (availBySeg[classSegIdx[c]][d][p] === 2) cost += weights.preferNot;
           }
         }
-        if (aFirst !== -1) cost += (aLast - aFirst + 1 - aCnt) * weights.teacherGap;
+        if (aFirst !== -1) cost += (aLast - aFirst + 1 - aCnt) * gapWeight;
       }
     }
     return cost;
@@ -1028,9 +1072,9 @@ export function createTimetableSolverSession(
     return cost;
   }
 
-  function evalTotalCost(state: SolverState): number {
+  function evalTotalCost(state: SolverState, gapWeight = weights.teacherGap): number {
     let total = 0;
-    for (let t = 0; t < numTeachers; t++) total += evalTeacherCost(state, t);
+    for (let t = 0; t < numTeachers; t++) total += evalTeacherCost(state, t, gapWeight);
     for (let c = 0; c < numClasses; c++) total += evalClassCost(state, c);
     return total;
   }
@@ -1137,7 +1181,8 @@ export function createTimetableSolverSession(
     startClass: number,
     s1: number,
     s2: number,
-    acceptFn?: (delta: number) => boolean,
+    acceptFn?: (deltaCost: number, deltaGaps: number) => boolean,
+    gapWeight = weights.teacherGap,
   ): boolean {
     if (s1 === s2) return false;
     const d1 = Math.floor(s1 / totalPeriods);
@@ -1206,16 +1251,26 @@ export function createTimetableSolverSession(
       }
 
       let oldCost = 0;
+      let oldGaps = 0;
       for (let i = 0; i < tail; i++) oldCost += evalClassCost(state, kempeList[i]);
-      for (let i = 0; i < affectedTeachers.length; i++) oldCost += evalTeacherCost(state, affectedTeachers[i]);
+      for (let i = 0; i < affectedTeachers.length; i++) {
+        const t = affectedTeachers[i];
+        oldCost += evalTeacherCost(state, t, gapWeight);
+        oldGaps += countTeacherGaps(state, t);
+      }
 
       applyKempeSwap(state, tail, s1, s2, d1, d2);
 
       let newCost = 0;
+      let newGaps = 0;
       for (let i = 0; i < tail; i++) newCost += evalClassCost(state, kempeList[i]);
-      for (let i = 0; i < affectedTeachers.length; i++) newCost += evalTeacherCost(state, affectedTeachers[i]);
+      for (let i = 0; i < affectedTeachers.length; i++) {
+        const t = affectedTeachers[i];
+        newCost += evalTeacherCost(state, t, gapWeight);
+        newGaps += countTeacherGaps(state, t);
+      }
 
-      if (!acceptFn(newCost - oldCost)) {
+      if (!acceptFn(newCost - oldCost, newGaps - oldGaps)) {
         applyKempeSwap(state, tail, s1, s2, d1, d2);
         return false;
       }
@@ -1989,10 +2044,13 @@ export function createTimetableSolverSession(
 
   let bestState: SolverState | null = null;
   let bestUnplaced: number[] = [];
+  let bestGaps: number | null = null;
   let bestCost = Infinity;
   let attempt = 0;
   let lastAttemptUnplaced = Infinity;
+  let lastAttemptGaps: number | null = null;
   let zeroUnplacedBonusSamples = 0;
+  let gapSearchCycles = 0;
 
   function buildBottlenecks(): SolverBottleneck[] {
     const list: SolverBottleneck[] = [];
@@ -2011,26 +2069,435 @@ export function createTimetableSolverSession(
     return list.slice(0, 8);
   }
 
+  function findGapSites(state: SolverState, tIdx: number) {
+    const busy = state.teacherBusy[tIdx];
+    const shifts: [number, number][] = [[0, morningMax]];
+    if (afternoonMax > 0) shifts.push([morningMax, totalPeriods]);
+    const sites: { d: number; first: number; last: number; gapPeriods: number[]; sStart: number; sEnd: number }[] = [];
+    for (let d = 0; d < numDays; d++) {
+      const base = d * totalPeriods;
+      for (const [sStart, sEnd] of shifts) {
+        let first = -1;
+        let last = -1;
+        let cnt = 0;
+        for (let p = sStart; p < sEnd; p++) {
+          if (busy[base + p] !== -1) {
+            if (first === -1) first = p;
+            last = p;
+            cnt++;
+          }
+        }
+        if (first !== -1 && last - first + 1 > cnt) {
+          const gapPeriods: number[] = [];
+          for (let p = first + 1; p < last; p++) {
+            if (busy[base + p] === -1) gapPeriods.push(p);
+          }
+          sites.push({ d, first, last, gapPeriods, sStart, sEnd });
+        }
+      }
+    }
+    return sites;
+  }
+
+  // Deterministic targeted Kempe-swap sweep that strictly reduces total teacher gaps
+  function tryEliminateTeacherGaps(state: SolverState, maxPasses = 5): number {
+    let totalGaps = countTotalTeacherGaps(state);
+    if (totalGaps === 0) return 0;
+
+    const acceptGapReduce = (deltaCost: number, deltaGaps: number) => {
+      if (deltaGaps < 0) {
+        totalGaps += deltaGaps;
+        return true;
+      }
+      void deltaCost;
+      return false;
+    };
+
+    for (let pass = 0; pass < maxPasses && totalGaps > 0; pass++) {
+      let improved = false;
+
+      for (let t = 0; t < numTeachers && totalGaps > 0; t++) {
+        const sites = findGapSites(state, t);
+        if (sites.length === 0) continue;
+        const busy = state.teacherBusy[t];
+
+        for (const site of sites) {
+          if (totalGaps === 0) break;
+          const baseD = site.d * totalPeriods;
+          const edgeSlots = [baseD + site.first, baseD + site.last];
+
+          // Strategy A: Same-day compact — swap first or last lesson into a gap slot on the same day
+          for (const sEdge of edgeSlots) {
+            const cEdge = busy[sEdge];
+            if (cEdge === -1) continue;
+            for (const gp of site.gapPeriods) {
+              const sGap = baseD + gp;
+              if (classSlotActive[cEdge][sGap] !== 1) continue;
+              if (tryKempeSwap(state, cEdge, sEdge, sGap, acceptGapReduce)) {
+                improved = true;
+                break;
+              }
+            }
+            if (improved) break;
+          }
+          if (improved) break;
+
+          // Strategy B: Cross-day plug — pull an edge lesson of teacher t from another day into sGap
+          for (const gp of site.gapPeriods) {
+            const sGap = baseD + gp;
+            for (let d2 = 0; d2 < numDays; d2++) {
+              if (d2 === site.d) continue;
+              const base2 = d2 * totalPeriods;
+              let f2 = -1;
+              let l2 = -1;
+              for (let p = site.sStart; p < site.sEnd; p++) {
+                if (busy[base2 + p] !== -1) {
+                  if (f2 === -1) f2 = p;
+                  l2 = p;
+                }
+              }
+              if (f2 === -1) continue;
+              const pullSlots = f2 === l2 ? [base2 + f2] : [base2 + f2, base2 + l2];
+              for (const sPull of pullSlots) {
+                const cPull = busy[sPull];
+                if (cPull === -1 || classSlotActive[cPull][sGap] !== 1) continue;
+                if (tryKempeSwap(state, cPull, sPull, sGap, acceptGapReduce)) {
+                  improved = true;
+                  break;
+                }
+              }
+              if (improved) break;
+            }
+            if (improved) break;
+          }
+          if (improved) break;
+
+          // Strategy C: Cross-day vacate — move first/last lesson on gapped day to any valid slot of its class
+          for (const sEdge of edgeSlots) {
+            const cEdge = busy[sEdge];
+            if (cEdge === -1) continue;
+            const validC = classValidSlots[cEdge];
+            for (let i = 0; i < validC.length; i++) {
+              const sTarget = validC[i];
+              if (sTarget === sEdge) continue;
+              if (tryKempeSwap(state, cEdge, sEdge, sTarget, acceptGapReduce)) {
+                improved = true;
+                break;
+              }
+            }
+            if (improved) break;
+          }
+          if (improved) break;
+        }
+      }
+
+      // If few gaps remain and targeted moves didn't reduce them, try an exhaustive pair sweep over all classes
+      if (!improved && totalGaps > 0 && totalGaps <= 4) {
+        outer: for (let cIdx = 0; cIdx < numClasses; cIdx++) {
+          const validC = classValidSlots[cIdx];
+          for (let a = 0; a < validC.length; a++) {
+            const s1 = validC[a];
+            for (let b = a + 1; b < validC.length; b++) {
+              const s2 = validC[b];
+              if (state.grid[cIdx][s1] === -1 && state.grid[cIdx][s2] === -1) continue;
+              if (tryKempeSwap(state, cIdx, s1, s2, acceptGapReduce)) {
+                improved = true;
+                break outer;
+              }
+            }
+          }
+        }
+      }
+
+      if (!improved) break;
+    }
+
+    return totalGaps;
+  }
+
+  function runOptimizationSA(
+    inputState: SolverState,
+    iterations: number,
+    opts: { gapWeight: number; stopAtZeroGaps: boolean; forbidGapIncrease: boolean },
+  ): { state: SolverState; gaps: number; cost: number } {
+    const state = cloneState(inputState);
+    const gapW = opts.gapWeight;
+    let currentCost = evalTotalCost(state, gapW);
+    let currentGaps = countTotalTeacherGaps(state);
+    let bestLocalState = cloneState(state);
+    let bestLocalGaps = currentGaps;
+    let bestLocalCost = currentCost;
+
+    if (numClasses === 0 || (opts.stopAtZeroGaps && currentGaps === 0)) {
+      return { state: bestLocalState, gaps: bestLocalGaps, cost: evalTotalCost(bestLocalState) };
+    }
+
+    const startTemp = opts.gapWeight > weights.teacherGap ? 220 : 95;
+    const endTemp = 0.8;
+    const cooling = Math.pow(endTemp / startTemp, 1 / Math.max(1, iterations));
+    let temp = startTemp;
+
+    const acceptSA = (deltaCost: number, deltaGaps: number) => {
+      if (opts.forbidGapIncrease && deltaGaps > 0) return false;
+      if (deltaCost <= 0 || rng() < Math.exp(-deltaCost / temp)) {
+        currentCost += deltaCost;
+        currentGaps += deltaGaps;
+        return true;
+      }
+      return false;
+    };
+
+    for (let iter = 0; iter < iterations; iter++) {
+      if (bestLocalCost === 0) break;
+      if (opts.stopAtZeroGaps && bestLocalGaps === 0) break;
+
+      let moved = false;
+      const moveRoll = rng();
+      const gapProb = opts.stopAtZeroGaps ? 0.48 : 0.3;
+
+      if (moveRoll < gapProb && numTeachers > 0 && currentGaps > 0) {
+        const tStart = Math.floor(rng() * numTeachers);
+        let targetT = -1;
+        let site: ReturnType<typeof findGapSites>[number] | null = null;
+        for (let offset = 0; offset < numTeachers; offset++) {
+          const t = (tStart + offset) % numTeachers;
+          const sites = findGapSites(state, t);
+          if (sites.length > 0) {
+            targetT = t;
+            site = sites[Math.floor(rng() * sites.length)];
+            break;
+          }
+        }
+        if (targetT !== -1 && site) {
+          const busy = state.teacherBusy[targetT];
+          const gapP = site.gapPeriods[Math.floor(rng() * site.gapPeriods.length)];
+          const gapSlot = site.d * totalPeriods + gapP;
+          const subRoll = rng();
+
+          if (subRoll < 0.45) {
+            // Same-day edge -> gap slot
+            const edgeP = rng() < 0.5 ? site.first : site.last;
+            const sEdge = site.d * totalPeriods + edgeP;
+            const cEdge = busy[sEdge];
+            if (cEdge !== -1 && classSlotActive[cEdge][gapSlot] === 1) {
+              moved = tryKempeSwap(state, cEdge, sEdge, gapSlot, acceptSA, gapW);
+            }
+          } else if (subRoll < 0.78) {
+            // Cross-day edge lesson of targetT -> gap slot
+            const d2Start = Math.floor(rng() * numDays);
+            for (let off = 0; off < numDays; off++) {
+              const d2 = (d2Start + off) % numDays;
+              if (d2 === site.d) continue;
+              const base2 = d2 * totalPeriods;
+              let f2 = -1;
+              let l2 = -1;
+              for (let p = site.sStart; p < site.sEnd; p++) {
+                if (busy[base2 + p] !== -1) {
+                  if (f2 === -1) f2 = p;
+                  l2 = p;
+                }
+              }
+              if (f2 !== -1) {
+                const sPull = base2 + (rng() < 0.5 ? f2 : l2);
+                const cPull = busy[sPull];
+                if (cPull !== -1 && classSlotActive[cPull][gapSlot] === 1) {
+                  moved = tryKempeSwap(state, cPull, sPull, gapSlot, acceptSA, gapW);
+                  break;
+                }
+              }
+            }
+          } else {
+            // Move edge lesson on gapped day to another valid slot (prefer adjacent to teacher's block on another day)
+            const edgeP = rng() < 0.5 ? site.first : site.last;
+            const sEdge = site.d * totalPeriods + edgeP;
+            const cEdge = busy[sEdge];
+            if (cEdge !== -1) {
+              const validC = classValidSlots[cEdge];
+              if (validC.length > 0) {
+                const sTarget = validC[Math.floor(rng() * validC.length)];
+                moved = tryKempeSwap(state, cEdge, sEdge, sTarget, acceptSA, gapW);
+              }
+            }
+          }
+        }
+      } else if (moveRoll < gapProb + 0.25 && currItems.length > 0) {
+        const cIdx = Math.floor(rng() * numClasses);
+        const [startCI, endCI] = classCurrRanges[cIdx];
+        if (endCI > startCI) {
+          const g = state.grid[cIdx];
+          const ciStart = startCI + Math.floor(rng() * (endCI - startCI));
+          for (let k = 0; k < endCI - startCI; k++) {
+            const ciIdx = startCI + ((ciStart - startCI + k) % (endCI - startCI));
+            const ci = currItems[ciIdx];
+            if (ci.doubleMode !== 'prefer' || ci.weeklyLessons < 2 || ci.maxPerDay < 2) continue;
+            const singleSlots: { d: number; p: number; slot: number }[] = [];
+            for (let d = 0; d < numDays; d++) {
+              if (state.dayCurrCount[ciIdx * numDays + d] === 1) {
+                const base = d * totalPeriods;
+                for (let p = 0; p < totalPeriods; p++) {
+                  if (g[base + p] === ciIdx) {
+                    singleSlots.push({ d, p, slot: base + p });
+                    break;
+                  }
+                }
+              }
+            }
+            if (singleSlots.length >= 2) {
+              const a = singleSlots[Math.floor(rng() * singleSlots.length)];
+              let b = singleSlots[Math.floor(rng() * singleSlots.length)];
+              if (b.slot === a.slot) b = singleSlots[(singleSlots.indexOf(a) + 1) % singleSlots.length];
+              const adj: number[] = [];
+              const inMorn = b.p < morningMax;
+              const sStart = inMorn ? 0 : morningMax;
+              const sEnd = inMorn ? morningMax : totalPeriods;
+              if (b.p > sStart && classSlotActive[cIdx][b.d * totalPeriods + (b.p - 1)] === 1) {
+                adj.push(b.d * totalPeriods + (b.p - 1));
+              }
+              if (b.p + 1 < sEnd && classSlotActive[cIdx][b.d * totalPeriods + (b.p + 1)] === 1) {
+                adj.push(b.d * totalPeriods + (b.p + 1));
+              }
+              if (adj.length > 0) {
+                moved = tryKempeSwap(state, cIdx, a.slot, adj[Math.floor(rng() * adj.length)], acceptSA, gapW);
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      if (!moved) {
+        const cIdx = Math.floor(rng() * numClasses);
+        const validC = classValidSlots[cIdx];
+        if (validC.length > 1) {
+          const s1 = validC[Math.floor(rng() * validC.length)];
+          const s2 = validC[Math.floor(rng() * validC.length)];
+          if (s1 !== s2 && (state.grid[cIdx][s1] !== -1 || state.grid[cIdx][s2] !== -1)) {
+            tryKempeSwap(state, cIdx, s1, s2, acceptSA, gapW);
+          }
+        }
+      }
+
+      const better = opts.stopAtZeroGaps
+        ? currentGaps < bestLocalGaps || (currentGaps === bestLocalGaps && currentCost < bestLocalCost)
+        : currentCost < bestLocalCost;
+      if (better) {
+        bestLocalGaps = currentGaps;
+        bestLocalCost = currentCost;
+        bestLocalState = cloneState(state);
+      }
+      temp *= cooling;
+    }
+
+    if (opts.stopAtZeroGaps && bestLocalGaps > 0) {
+      bestLocalGaps = tryEliminateTeacherGaps(bestLocalState, 5);
+    }
+
+    return {
+      state: bestLocalState,
+      gaps: bestLocalGaps,
+      cost: evalTotalCost(bestLocalState),
+    };
+  }
+
+  // ILS perturbation kick focused on teachers who currently have gaps
+  function applyGapKick(baseState: SolverState): SolverState {
+    const kicked = cloneState(baseState);
+    const gappedClasses: number[] = [];
+    for (let t = 0; t < numTeachers; t++) {
+      if (countTeacherGaps(kicked, t) > 0) {
+        const busy = kicked.teacherBusy[t];
+        for (let s = 0; s < numSlotsTotal; s++) {
+          const c = busy[s];
+          if (c !== -1 && !gappedClasses.includes(c)) gappedClasses.push(c);
+        }
+      }
+    }
+    const kicks = 6 + Math.floor(rng() * 10);
+    for (let k = 0; k < kicks; k++) {
+      const cIdx =
+        gappedClasses.length > 0 && rng() < 0.72
+          ? gappedClasses[Math.floor(rng() * gappedClasses.length)]
+          : Math.floor(rng() * numClasses);
+      const vc = classValidSlots[cIdx];
+      if (vc.length > 1) {
+        const s1 = vc[Math.floor(rng() * vc.length)];
+        const s2 = vc[Math.floor(rng() * vc.length)];
+        if (s1 !== s2) tryKempeSwap(kicked, cIdx, s1, s2);
+      }
+    }
+    return kicked;
+  }
+
+  function updateGlobalBest(candState: SolverState, candUnplaced: number[], candGaps: number, candCost: number) {
+    if (bestState === null) {
+      bestState = candState;
+      bestUnplaced = candUnplaced;
+      bestGaps = candGaps;
+      bestCost = candCost;
+      return;
+    }
+    if (candUnplaced.length < bestUnplaced.length) {
+      bestState = candState;
+      bestUnplaced = candUnplaced;
+      bestGaps = candGaps;
+      bestCost = candCost;
+      return;
+    }
+    if (candUnplaced.length === bestUnplaced.length) {
+      if (untilZeroGaps) {
+        if (
+          bestGaps === null ||
+          candGaps < bestGaps ||
+          (candGaps === bestGaps && candCost < bestCost)
+        ) {
+          bestState = candState;
+          bestUnplaced = candUnplaced;
+          bestGaps = candGaps;
+          bestCost = candCost;
+        }
+      } else if (candCost < bestCost) {
+        bestState = candState;
+        bestUnplaced = candUnplaced;
+        bestGaps = candGaps;
+        bestCost = candCost;
+      }
+    }
+  }
+
   function runFeasibilityAttempt() {
     attempt++;
 
-    // Choose constructive strategy:
-    // Attempts 1..2 use standard double-aware constructive (fast & tidy on normal schedules).
-    // If we still have unplaced lessons, alternate Dynamic MRV+LCV, MRV+soft, and fail-weighted standard.
     let res: { state: SolverState; unplaced: number[] };
-    if (attempt <= 2 || (bestState !== null && bestUnplaced.length === 0)) {
-      res = runConstructiveStandard();
-    } else if (attempt % 3 === 0) {
-      res = runConstructiveMRV(true);
-    } else if (attempt % 3 === 1) {
-      res = runConstructiveMRV(false);
-    } else {
-      res = runConstructiveStandard();
-    }
 
-    if (res.unplaced.length > 0) {
-      const lnsRounds = attempt === 1 ? 10 : res.unplaced.length <= 4 ? 26 : 16;
-      res = repairWithLNS(res.state, res.unplaced, lnsRounds);
+    // If we already achieved 0 unplaced and are searching for 0 gaps, alternate ILS kicks and fresh restarts
+    if (bestState !== null && bestUnplaced.length === 0 && untilZeroGaps && (bestGaps ?? 1) > 0) {
+      gapSearchCycles++;
+      if (gapSearchCycles % 2 === 1) {
+        // ILS perturbation from bestState (guaranteed 0 unplaced via Kempe swaps!)
+        res = { state: applyGapKick(bestState), unplaced: [] };
+      } else {
+        // Fresh 0-unplaced constructive attempt
+        res = gapSearchCycles % 4 === 0 ? runConstructiveMRV(false) : runConstructiveStandard();
+        if (res.unplaced.length > 0) {
+          res = repairWithLNS(res.state, res.unplaced, 18);
+        }
+      }
+    } else {
+      // Phase 1: Focus on reaching 0 unplaced lessons
+      if (attempt <= 2 || (bestState !== null && bestUnplaced.length === 0)) {
+        res = runConstructiveStandard();
+      } else if (attempt % 3 === 0) {
+        res = runConstructiveMRV(true);
+      } else if (attempt % 3 === 1) {
+        res = runConstructiveMRV(false);
+      } else {
+        res = runConstructiveStandard();
+      }
+
+      if (res.unplaced.length > 0) {
+        const lnsRounds = attempt === 1 ? 10 : res.unplaced.length <= 4 ? 26 : 16;
+        res = repairWithLNS(res.state, res.unplaced, lnsRounds);
+      }
     }
 
     // Update adaptive conflict weights & failure diagnostics
@@ -2053,30 +2520,53 @@ export function createTimetableSolverSession(
       }
     }
 
-    const cost = evalTotalCost(res.state);
-    lastAttemptUnplaced = res.unplaced.length;
+    let candState = res.state;
+    let candGaps = countTotalTeacherGaps(candState);
+    let candCost = evalTotalCost(candState);
 
-    if (
-      bestState === null ||
-      res.unplaced.length < bestUnplaced.length ||
-      (res.unplaced.length === bestUnplaced.length && cost < bestCost)
-    ) {
-      bestState = res.state;
-      bestUnplaced = res.unplaced;
-      bestCost = cost;
+    // Phase 2 (Gap elimination): whenever we have 0 unplaced and want 0 gaps, aggressively eliminate teacher gaps!
+    if (res.unplaced.length === 0 && untilZeroGaps && candGaps > 0) {
+      candGaps = tryEliminateTeacherGaps(candState, 4);
+      if (candGaps > 0) {
+        const gapWeightBoost = Math.max(weights.teacherGap * 4, 850);
+        const gapIters = gapSearchCycles === 0 ? 18000 : 14000;
+        const gapOpt = runOptimizationSA(candState, gapIters, {
+          gapWeight: gapWeightBoost,
+          stopAtZeroGaps: true,
+          forbidGapIncrease: false,
+        });
+        candState = gapOpt.state;
+        candGaps = gapOpt.gaps;
+      }
+      candCost = evalTotalCost(candState);
     }
+
+    lastAttemptUnplaced = res.unplaced.length;
+    lastAttemptGaps = candGaps;
+
+    updateGlobalBest(candState, res.unplaced, candGaps, candCost);
 
     const elapsed = Date.now() - startTime;
     let done = false;
 
-    if (bestUnplaced.length === 0) {
-      // If we hit 0 unplaced quickly on early attempts, grab a few extra fast samples to pick the cleanest start for SA
-      if (attempt === 1) zeroUnplacedBonusSamples = Math.min(restarts, 6);
-      if (bestCost === 0 || attempt >= zeroUnplacedBonusSamples || elapsed > 350) {
+    const zeroUnplacedAchieved = bestUnplaced.length === 0;
+    const zeroGapsAchieved = !untilZeroGaps || bestGaps === 0;
+
+    if (zeroUnplacedAchieved && zeroGapsAchieved) {
+      if (!untilZeroGaps) {
+        // Grab a few quick extra samples on attempt 1 if fast, to pick cleanest start for SA
+        if (attempt === 1) zeroUnplacedBonusSamples = Math.min(restarts, 6);
+        if (bestCost === 0 || attempt >= zeroUnplacedBonusSamples || elapsed > 350) {
+          done = true;
+        }
+      } else {
+        // Achieved BOTH 0 unplaced AND 0 teacher gaps!
         done = true;
       }
-    } else if (!untilZeroUnplaced) {
+    } else if (!untilZeroUnplaced && !untilZeroGaps) {
       if (attempt >= restarts) done = true;
+    } else if (!untilZeroUnplaced && !zeroUnplacedAchieved && attempt >= restarts) {
+      done = true;
     } else {
       if (maxTimeMs > 0 && elapsed >= maxTimeMs) done = true;
       if (maxAttempts > 0 && attempt >= maxAttempts) done = true;
@@ -2086,18 +2576,25 @@ export function createTimetableSolverSession(
       attempt,
       currentUnplaced: lastAttemptUnplaced,
       bestUnplaced: bestUnplaced.length,
+      currentGaps: lastAttemptGaps,
+      bestGaps,
       done,
     };
   }
 
-  function getProgress(phase: 'feasibility' | 'optimizing' = 'feasibility'): SolverProgress {
+  function getProgress(phase?: 'feasibility' | 'gaps' | 'optimizing'): SolverProgress {
+    const inferredPhase =
+      phase ??
+      (bestState !== null && bestUnplaced.length === 0 && untilZeroGaps ? 'gaps' : 'feasibility');
     return {
-      phase,
+      phase: inferredPhase,
       attempt,
       bestUnplaced: bestState ? bestUnplaced.length : 0,
       currentUnplaced: lastAttemptUnplaced === Infinity ? 0 : lastAttemptUnplaced,
+      bestGaps,
+      currentGaps: lastAttemptGaps,
       elapsedMs: Date.now() - startTime,
-      maxTimeMs: untilZeroUnplaced ? maxTimeMs : 0,
+      maxTimeMs: untilZeroUnplaced || untilZeroGaps ? maxTimeMs : 0,
       bottlenecks: buildBottlenecks(),
     };
   }
@@ -2107,160 +2604,30 @@ export function createTimetableSolverSession(
       runFeasibilityAttempt();
     }
 
-    const state = cloneState(bestState!);
     let unplacedList = [...bestUnplaced];
-    let currentCost = evalTotalCost(state);
-    let optimizedState = cloneState(state);
-    let optimizedCost = currentCost;
+    const lockGaps = untilZeroGaps && bestUnplaced.length === 0 && bestGaps !== null;
 
-    // Phase 2: Quality optimization via Kempe-swap Simulated Annealing + deterministic hill climbing
-    // Kempe swaps preserve all placed lessons and never introduce hard conflicts!
-    if (numClasses > 0 && currentCost > 0) {
-      const startTemp = 95;
-      const endTemp = 0.8;
-      const cooling = Math.pow(endTemp / startTemp, 1 / Math.max(1, saIterations));
-      let temp = startTemp;
+    // Phase 3: Quality optimization (doubles, preferNot, class holes) via Kempe-swap SA + hill climbing
+    // When lockGaps is true, strictly forbid any move that increases teacher gaps above bestGaps!
+    const polishIters = lockGaps ? Math.min(saIterations, 22000) : saIterations;
+    const polished = runOptimizationSA(bestState!, polishIters, {
+      gapWeight: weights.teacherGap,
+      stopAtZeroGaps: false,
+      forbidGapIncrease: lockGaps,
+    });
+    const optimizedState = polished.state;
+    let optimizedCost = polished.cost;
 
-      const acceptSA = (delta: number) => {
-        if (delta <= 0) {
-          currentCost += delta;
-          return true;
-        }
-        if (rng() < Math.exp(-delta / temp)) {
-          currentCost += delta;
-          return true;
-        }
-        return false;
-      };
-
-      for (let iter = 0; iter < saIterations; iter++) {
-        if (optimizedCost === 0) break;
-        let moved = false;
-        const moveRoll = rng();
-
-        if (moveRoll < 0.3 && numTeachers > 0) {
-          const tStart = Math.floor(rng() * numTeachers);
-          let targetT = -1;
-          let targetD = -1;
-          let gapP = -1;
-          let edgeP = -1;
-          for (let offset = 0; offset < numTeachers; offset++) {
-            const t = (tStart + offset) % numTeachers;
-            const busy = state.teacherBusy[t];
-            for (let d = 0; d < numDays; d++) {
-              const base = d * totalPeriods;
-              let first = -1;
-              let last = -1;
-              let cnt = 0;
-              for (let p = 0; p < morningMax; p++) {
-                if (busy[base + p] !== -1) {
-                  if (first === -1) first = p;
-                  last = p;
-                  cnt++;
-                }
-              }
-              if (first !== -1 && last - first + 1 > cnt) {
-                targetT = t;
-                targetD = d;
-                for (let p = first + 1; p < last; p++) {
-                  if (busy[base + p] === -1) {
-                    gapP = p;
-                    break;
-                  }
-                }
-                edgeP = rng() < 0.5 ? first : last;
-                break;
-              }
-            }
-            if (targetT !== -1) break;
-          }
-          if (targetT !== -1) {
-            const sEdge = targetD * totalPeriods + edgeP;
-            const cEdge = state.teacherBusy[targetT][sEdge];
-            if (cEdge !== -1) {
-              const validC = classValidSlots[cEdge];
-              const gapSlot = targetD * totalPeriods + gapP;
-              if (validC.length > 0) {
-                const sTarget =
-                  rng() < 0.55 && classSlotActive[cEdge][gapSlot] === 1
-                    ? gapSlot
-                    : validC[Math.floor(rng() * validC.length)];
-                moved = tryKempeSwap(state, cEdge, sEdge, sTarget, acceptSA);
-              }
-            }
-          }
-        } else if (moveRoll < 0.55 && currItems.length > 0) {
-          const cIdx = Math.floor(rng() * numClasses);
-          const [startCI, endCI] = classCurrRanges[cIdx];
-          if (endCI > startCI) {
-            const g = state.grid[cIdx];
-            const ciStart = startCI + Math.floor(rng() * (endCI - startCI));
-            for (let k = 0; k < endCI - startCI; k++) {
-              const ciIdx = startCI + ((ciStart - startCI + k) % (endCI - startCI));
-              const ci = currItems[ciIdx];
-              if (ci.doubleMode !== 'prefer' || ci.weeklyLessons < 2 || ci.maxPerDay < 2) continue;
-              const singleSlots: { d: number; p: number; slot: number }[] = [];
-              for (let d = 0; d < numDays; d++) {
-                if (state.dayCurrCount[ciIdx * numDays + d] === 1) {
-                  const base = d * totalPeriods;
-                  for (let p = 0; p < totalPeriods; p++) {
-                    if (g[base + p] === ciIdx) {
-                      singleSlots.push({ d, p, slot: base + p });
-                      break;
-                    }
-                  }
-                }
-              }
-              if (singleSlots.length >= 2) {
-                const a = singleSlots[Math.floor(rng() * singleSlots.length)];
-                let b = singleSlots[Math.floor(rng() * singleSlots.length)];
-                if (b.slot === a.slot) b = singleSlots[(singleSlots.indexOf(a) + 1) % singleSlots.length];
-                const adj: number[] = [];
-                const inMorn = b.p < morningMax;
-                const sStart = inMorn ? 0 : morningMax;
-                const sEnd = inMorn ? morningMax : totalPeriods;
-                if (b.p > sStart && classSlotActive[cIdx][b.d * totalPeriods + (b.p - 1)] === 1) {
-                  adj.push(b.d * totalPeriods + (b.p - 1));
-                }
-                if (b.p + 1 < sEnd && classSlotActive[cIdx][b.d * totalPeriods + (b.p + 1)] === 1) {
-                  adj.push(b.d * totalPeriods + (b.p + 1));
-                }
-                if (adj.length > 0) {
-                  moved = tryKempeSwap(state, cIdx, a.slot, adj[Math.floor(rng() * adj.length)], acceptSA);
-                }
-                break;
-              }
-            }
-          }
-        }
-
-        if (!moved) {
-          const cIdx = Math.floor(rng() * numClasses);
-          const validC = classValidSlots[cIdx];
-          if (validC.length > 1) {
-            const s1 = validC[Math.floor(rng() * validC.length)];
-            const s2 = validC[Math.floor(rng() * validC.length)];
-            if (s1 !== s2 && (state.grid[cIdx][s1] !== -1 || state.grid[cIdx][s2] !== -1)) {
-              tryKempeSwap(state, cIdx, s1, s2, acceptSA);
-            }
-          }
-        }
-
-        if (currentCost < optimizedCost) {
-          optimizedCost = currentCost;
-          optimizedState = cloneState(state);
-        }
-        temp *= cooling;
+    const acceptStrict = (deltaCost: number, deltaGaps: number) => {
+      if (lockGaps && deltaGaps > 0) return false;
+      if (deltaCost < 0) {
+        optimizedCost += deltaCost;
+        return true;
       }
+      return false;
+    };
 
-      const acceptStrict = (delta: number) => {
-        if (delta < 0) {
-          optimizedCost += delta;
-          return true;
-        }
-        return false;
-      };
-
+    if (numClasses > 0 && optimizedCost > 0) {
       for (let pass = 0; pass < 3; pass++) {
         let improved = false;
         for (let cIdx = 0; cIdx < numClasses; cIdx++) {
@@ -2329,6 +2696,7 @@ export function createTimetableSolverSession(
     getProgress,
     finalize,
     getBestUnplaced: () => (bestState ? bestUnplaced.length : 0),
+    getBestGaps: () => bestGaps,
     getAttempt: () => attempt,
   };
 }

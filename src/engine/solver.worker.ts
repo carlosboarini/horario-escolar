@@ -53,7 +53,8 @@ async function runSolver(runId: number, data: TimetableData, options: Generation
   try {
     const session = createTimetableSolverSession(data, options);
     let lastReportTime = 0;
-    let lastBestReported = Infinity;
+    let lastBestUnplaced = Infinity;
+    let lastBestGaps = Infinity;
 
     while (activeRunId === runId && !stopRequested) {
       const chunkStart = Date.now();
@@ -64,18 +65,21 @@ async function runSolver(runId: number, data: TimetableData, options: Generation
         const step = session.runFeasibilityAttempt();
         stepDone = step.done;
         const now = Date.now();
+        const gapsVal = step.bestGaps ?? Infinity;
 
         if (
-          step.bestUnplaced < lastBestReported ||
+          step.bestUnplaced < lastBestUnplaced ||
+          gapsVal < lastBestGaps ||
           now - lastReportTime >= 110 ||
           stepDone
         ) {
-          lastBestReported = step.bestUnplaced;
+          lastBestUnplaced = step.bestUnplaced;
+          lastBestGaps = gapsVal;
           lastReportTime = now;
           workerScope.postMessage({
             type: 'progress',
             runId,
-            progress: session.getProgress('feasibility'),
+            progress: session.getProgress(),
           });
         }
 
@@ -98,7 +102,10 @@ async function runSolver(runId: number, data: TimetableData, options: Generation
 
     if (activeRunId !== runId) return;
 
-    const stoppedEarly = stopRequested && session.getBestUnplaced() > 0;
+    const stoppedEarly =
+      stopRequested &&
+      (session.getBestUnplaced() > 0 ||
+        (options.untilZeroGaps !== false && (session.getBestGaps() ?? 1) > 0));
     const result = session.finalize(stoppedEarly);
 
     if (activeRunId !== runId) return;
