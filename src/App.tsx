@@ -554,6 +554,44 @@ export default function App() {
     showToast(`Matriz e carga horária copiadas de ${src.name}.`, 'success');
   };
 
+  const handleMoveClass = (classId: string, direction: -1 | 1) => {
+    setData((prev) => {
+      const idx = prev.classes.findIndex((c) => c.id === classId);
+      const targetIdx = idx + direction;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= prev.classes.length) return prev;
+      const next = [...prev.classes];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      return { ...prev, classes: next };
+    });
+  };
+
+  const handleReorderClass = (sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    setData((prev) => {
+      const fromIdx = prev.classes.findIndex((c) => c.id === sourceId);
+      const toIdx = prev.classes.findIndex((c) => c.id === targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev.classes];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return { ...prev, classes: next };
+    });
+  };
+
+  const handleSortClasses = () => {
+    setData((prev) => {
+      const segRank = (seg: SchoolClass['segment']) => (seg === 'Fundamental II' ? 0 : 1);
+      const next = [...prev.classes].sort((a, b) => {
+        const diffSeg = segRank(a.segment) - segRank(b.segment);
+        if (diffSeg !== 0) return diffSeg;
+        return a.name.localeCompare(b.name, 'pt-BR', { numeric: true, sensitivity: 'base' });
+      });
+      return { ...prev, classes: next };
+    });
+    showToast('Turmas ordenadas por segmento e ordem alfanumérica.', 'success');
+  };
+
   // Teacher CRUD
   const handleAddTeacher = () => {
     const id = `t_${Math.random().toString(36).slice(2, 9)}`;
@@ -745,6 +783,9 @@ export default function App() {
                 onUpdateClass={handleUpdateClass}
                 onDeleteClass={handleDeleteClass}
                 onCopyMatrix={handleCopyMatrix}
+                onMoveClass={handleMoveClass}
+                onReorderClass={handleReorderClass}
+                onSortClasses={handleSortClasses}
               />
             )}
 

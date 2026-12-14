@@ -1,5 +1,14 @@
 import { useState } from 'react';
-import { Copy, Plus, Search, Trash2 } from 'lucide-react';
+import {
+  ArrowUpDown,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  GripVertical,
+  Plus,
+  Search,
+  Trash2,
+} from 'lucide-react';
 import {
   getClassAfternoonPeriodsArray,
   getClassDailyPeriodsArray,
@@ -15,6 +24,9 @@ interface ClassesViewProps {
   onUpdateClass: (classId: string, updater: (cls: SchoolClass) => SchoolClass) => void;
   onDeleteClass: (classId: string) => void;
   onCopyMatrix: (targetClassId: string, sourceClassId: string) => void;
+  onMoveClass: (classId: string, direction: -1 | 1) => void;
+  onReorderClass: (sourceId: string, targetId: string) => void;
+  onSortClasses: () => void;
 }
 
 export function ClassesView({
@@ -25,9 +37,14 @@ export function ClassesView({
   onUpdateClass,
   onDeleteClass,
   onCopyMatrix,
+  onMoveClass,
+  onReorderClass,
+  onSortClasses,
 }: ClassesViewProps) {
   const [search, setSearch] = useState('');
   const [copyModalOpen, setCopyModalOpen] = useState(false);
+  const [draggedClassId, setDraggedClassId] = useState<string | null>(null);
+  const [dragOverClassId, setDragOverClassId] = useState<string | null>(null);
 
   const numDays = data.school.days.length;
   const morningMax = data.school.maxPeriods;
@@ -84,15 +101,29 @@ export function ClassesView({
     }));
   };
 
+  const canReorder = search.trim() === '' && data.classes.length > 1;
+
   return (
     <div className="split-layout">
       {/* Left List */}
       <aside className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="toolbar-row">
+        <div className="toolbar-row" style={{ gap: 6 }}>
           <strong style={{ fontSize: 14 }}>Turmas ({data.classes.length})</strong>
-          <button type="button" className="btn btn-primary btn-sm" onClick={onAddClass}>
-            <Plus size={14} /> Nova Turma
-          </button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {data.classes.length > 1 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onSortClasses}
+                title="Ordenar automaticamente por segmento e ordem natural (6ºA, 6ºB, 7ºA...)"
+              >
+                <ArrowUpDown size={13} /> Ordenar
+              </button>
+            )}
+            <button type="button" className="btn btn-primary btn-sm" onClick={onAddClass}>
+              <Plus size={14} /> Nova
+            </button>
+          </div>
         </div>
 
         <div style={{ position: 'relative' }}>
@@ -116,6 +147,12 @@ export function ClassesView({
           />
         </div>
 
+        {canReorder && (
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: -4 }}>
+            Arraste ou use ↑↓ para definir a ordem de exibição das turmas.
+          </div>
+        )}
+
         <div className="entity-list">
           {filtered.length === 0 && (
             <p style={{ fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center', padding: '16px 0' }}>
@@ -123,6 +160,7 @@ export function ClassesView({
             </p>
           )}
           {filtered.map((cls) => {
+            const globalIdx = data.classes.findIndex((c) => c.id === cls.id);
             const total = cls.curriculum.reduce((sum, i) => sum + (Number(i.weeklyLessons) || 0), 0);
             const cap = getClassWeeklyCapacity(cls, numDays, morningMax, afternoonMax);
             const dayArr = getClassDailyPeriodsArray(cls, numDays, morningMax);
@@ -133,14 +171,67 @@ export function ClassesView({
               (minP === maxP ? `${minP}/dia` : `${minP}–${maxP}/dia`) +
               (aftTotal > 0 ? ` + ${aftTotal} tarde` : '');
             const pillClass = total > cap ? 'pill-danger' : total === cap ? 'pill-success' : 'pill-warning';
+            const isDragOver = dragOverClassId === cls.id && draggedClassId !== cls.id;
             return (
-              <button
+              <div
                 key={cls.id}
-                type="button"
+                role="button"
+                tabIndex={0}
+                draggable={canReorder}
+                onDragStart={(e) => {
+                  if (!canReorder) return;
+                  setDraggedClassId(cls.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                }}
+                onDragOver={(e) => {
+                  if (!canReorder || !draggedClassId) return;
+                  e.preventDefault();
+                  if (dragOverClassId !== cls.id) setDragOverClassId(cls.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverClassId === cls.id) setDragOverClassId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (draggedClassId && draggedClassId !== cls.id) {
+                    onReorderClass(draggedClassId, cls.id);
+                  }
+                  setDraggedClassId(null);
+                  setDragOverClassId(null);
+                }}
+                onDragEnd={() => {
+                  setDraggedClassId(null);
+                  setDragOverClassId(null);
+                }}
                 className={`entity-row ${cls.id === selected?.id ? 'active' : ''}`}
+                style={{
+                  gap: 6,
+                  opacity: draggedClassId === cls.id ? 0.5 : 1,
+                  boxShadow: isDragOver ? 'inset 0 2px 0 0 var(--brand)' : undefined,
+                }}
                 onClick={() => onSelectClassId(cls.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectClassId(cls.id);
+                  }
+                }}
               >
-                <div style={{ minWidth: 0 }}>
+                {canReorder && (
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      color: 'var(--text-muted)',
+                      cursor: 'grab',
+                      flexShrink: 0,
+                      marginLeft: -4,
+                    }}
+                    title="Arraste para reordenar"
+                  >
+                    <GripVertical size={14} />
+                  </span>
+                )}
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600, fontSize: 13.5 }}>{cls.name}</div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                     {cls.segment} • {summaryLabel}
@@ -149,7 +240,34 @@ export function ClassesView({
                 <span className={`pill tabular ${pillClass}`}>
                   {total}/{cap}
                 </span>
-              </button>
+                {canReorder && (
+                  <div
+                    style={{ display: 'flex', flexDirection: 'column', gap: 1, flexShrink: 0 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className="btn-reorder"
+                      disabled={globalIdx <= 0}
+                      title="Mover turma para cima"
+                      aria-label={`Mover ${cls.name} para cima`}
+                      onClick={() => onMoveClass(cls.id, -1)}
+                    >
+                      <ChevronUp size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-reorder"
+                      disabled={globalIdx >= data.classes.length - 1}
+                      title="Mover turma para baixo"
+                      aria-label={`Mover ${cls.name} para baixo`}
+                      onClick={() => onMoveClass(cls.id, 1)}
+                    >
+                      <ChevronDown size={13} />
+                    </button>
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
