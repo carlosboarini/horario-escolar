@@ -289,10 +289,10 @@ export function ClassesView({
                           className="btn btn-sm"
                           style={{ padding: '4px 8px', fontSize: 11.5 }}
                           onClick={() =>
-                            applyDailyPreset(selected.id, 'Ensino Médio', [7, 7, 7, 7, 7], [0, 0, 0, 2, 0])
+                            applyDailyPreset(selected.id, 'Ensino Médio', [7, 7, 7, 7, 7], [0, 2, 0, 0, 0])
                           }
                         >
-                          3ª EM (7 manhã + 2 tarde)
+                          3ª EM (7 manhã + 2 tarde Ter)
                         </button>
                       </div>
                     </div>

@@ -513,7 +513,7 @@ export function TeachersView({
                                     colSpan={data.school.days.length + 1}
                                     style={{ background: 'var(--brand-soft)', color: 'var(--brand)' }}
                                   >
-                                    Período da Tarde (3ª Série EM)
+                                    Período da Tarde (3ª Série EM — Terça: Filosofia e Sociologia)
                                   </td>
                                 </tr>
                               )}

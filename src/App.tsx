@@ -9,6 +9,7 @@ import { TeachersView } from './components/TeachersView';
 import { Topbar } from './components/Topbar';
 import {
   SUBJECT_COLORS,
+  applyEm3TuesdayAfternoonRule,
   createBlankSchoolData,
   createDefaultAfternoonPeriods,
   createDefaultMorningPeriodsEM,
@@ -44,6 +45,7 @@ import type { SolverWorkerRequest, SolverWorkerResponse } from './engine/solver.
 import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
 
 const STORAGE_KEY = 'horario_escolar_react_v3';
+const EM3_TUE_MIG_KEY = 'horario_escolar_mig_em3_tue_v1';
 const THEME_KEY = 'horario_escolar_theme';
 
 function normalizeData(raw: TimetableData): TimetableData {
@@ -155,11 +157,31 @@ function loadInitialData(): TimetableData {
     if (raw) {
       const parsed = JSON.parse(raw) as TimetableData;
       if (parsed && parsed.school && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
-        return normalizeData(parsed);
+        let normalized = normalizeData(parsed);
+        if (localStorage.getItem(EM3_TUE_MIG_KEY) !== '1') {
+          normalized = normalizeData(applyEm3TuesdayAfternoonRule(normalized));
+          const val = validateInputs(normalized);
+          if (val.errors.length === 0) {
+            const gen = generateTimetable(normalized, {
+              keepLocked: true,
+              untilZeroUnplaced: true,
+              maxTimeMs: 4000,
+              seed: 2026,
+            });
+            normalized = { ...normalized, schedule: gen.schedule, unplaced: gen.unplaced };
+          }
+          localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+        }
+        return normalized;
       }
     }
   } catch {
     // fallback to sample
+  }
+  try {
+    localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+  } catch {
+    // ignore
   }
   return createSampleSchoolData();
 }

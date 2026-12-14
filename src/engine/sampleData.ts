@@ -218,14 +218,14 @@ export function createSampleSchoolData(): TimetableData {
     ],
   });
 
-  // 3ª Série EM: 7 aulas/dia de manhã (35) + 2 aulas à tarde em 1 dia (Quinta) = 37 aulas/semana
+  // 3ª Série EM: 7 aulas/dia de manhã (35) + 2 aulas à tarde na Terça (Filosofia e Sociologia) = 37 aulas/semana
   const makeEM3 = (id: string, name: string): SchoolClass => ({
     id,
     name,
     segment: 'Ensino Médio',
     periodsPerDay: 7,
     dailyPeriods: [7, 7, 7, 7, 7],
-    afternoonPeriods: [0, 0, 0, 2, 0],
+    afternoonPeriods: [0, 2, 0, 0, 0],
     curriculum: [
       item('mat', 't2', 5, 2, 'prefer'),
       item('port', 't4', 4, 2, 'prefer'),
@@ -253,19 +253,113 @@ export function createSampleSchoolData(): TimetableData {
     makeEM3('c_3em', '3ª Série EM'),
   ];
 
-  const base: TimetableData = {
+  const base: TimetableData = applyEm3TuesdayAfternoonRule({
     school,
     subjects,
     teachers,
     classes,
     schedule: createEmptySchedule(classes, school.days.length, totalP),
     unplaced: [],
-  };
+  });
 
-  const generated = generateTimetable(base, { seed: 2026 });
+  const generated = generateTimetable(base, { keepLocked: true, seed: 2026 });
   base.schedule = generated.schedule;
   base.unplaced = generated.unplaced;
   return base;
+}
+
+export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData {
+  const numDays = data.school.days.length;
+  const morningMax = data.school.maxPeriods;
+  const afternoonMax = data.school.afternoonMaxPeriods || 0;
+  const totalPeriods = morningMax + afternoonMax;
+  if (numDays < 2 || afternoonMax < 2) return data;
+
+  const tueIdxFound = data.school.days.findIndex((d) => /ter[cç]/i.test(d));
+  const tueIdx = tueIdxFound >= 0 ? tueIdxFound : 1;
+
+  const filSubjIds = new Set(
+    data.subjects
+      .filter((s) => s.id === 'fil' || /filosofia/i.test(s.name))
+      .map((s) => s.id),
+  );
+  const socSubjIds = new Set(
+    data.subjects
+      .filter((s) => s.id === 'soc' || /sociologia/i.test(s.name))
+      .map((s) => s.id),
+  );
+
+  const schedule: TimetableData['schedule'] = {};
+  for (const cls of data.classes) {
+    const src = data.schedule[cls.id];
+    schedule[cls.id] = Array.from({ length: numDays }, (_, d) =>
+      Array.from({ length: totalPeriods }, (_, p) => {
+        const cell = src?.[d]?.[p] ?? null;
+        return cell ? { ...cell } : null;
+      }),
+    );
+  }
+
+  const classes = data.classes.map((cls) => {
+    const isEm3 = cls.id === 'c_3em' || /3[ªa]\s*s[eé]rie/i.test(cls.name);
+    if (!isEm3) return cls;
+
+    const nextAft = Array.from({ length: numDays }, (_, d) => (d === tueIdx ? 2 : 0));
+    const grid = schedule[cls.id];
+
+    // Clear any afternoon slots on non-Tuesday days
+    for (let d = 0; d < numDays; d++) {
+      if (d === tueIdx) continue;
+      for (let p = morningMax; p < totalPeriods; p++) {
+        grid[d][p] = null;
+      }
+    }
+
+    const filItem = cls.curriculum.find((it) => filSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
+    const socItem = cls.curriculum.find((it) => socSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
+
+    // Clear previous placements of Filosofia and Sociologia in this class so they don't duplicate
+    for (let d = 0; d < numDays; d++) {
+      for (let p = 0; p < totalPeriods; p++) {
+        const cell = grid[d][p];
+        if (!cell) continue;
+        if (
+          (filItem && (cell.curriculumId === filItem.id || cell.subjectId === filItem.subjectId)) ||
+          (socItem && (cell.curriculumId === socItem.id || cell.subjectId === socItem.subjectId))
+        ) {
+          grid[d][p] = null;
+        }
+      }
+    }
+
+    if (filItem && filItem.teacherId) {
+      grid[tueIdx][morningMax] = {
+        subjectId: filItem.subjectId,
+        teacherId: filItem.teacherId,
+        curriculumId: filItem.id,
+        locked: true,
+      };
+    }
+    if (socItem && socItem.teacherId) {
+      grid[tueIdx][morningMax + 1] = {
+        subjectId: socItem.subjectId,
+        teacherId: socItem.teacherId,
+        curriculumId: socItem.id,
+        locked: true,
+      };
+    }
+
+    return {
+      ...cls,
+      afternoonPeriods: nextAft,
+    };
+  });
+
+  return {
+    ...data,
+    classes,
+    schedule,
+  };
 }
 
 export function createBlankSchoolData(): TimetableData {
