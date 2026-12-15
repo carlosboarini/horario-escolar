@@ -145,7 +145,7 @@ export function createSampleSchoolData(): TimetableData {
     { id: 't2', name: 'Profa. Ana Paula Silva', subjectIds: ['mat'], maxWeeklyLessons: 20, availability: makeAvailability(5, totalP, { unavailableDays: [4] }) },
     { id: 't3', name: 'Profa. Beatriz Oliveira', subjectIds: ['port'], maxWeeklyLessons: 26, availability: makeAvailability(5, totalP, { unavailablePeriods: [6, 7, 8], preferNotSlots: [[0, 0]] }) },
     { id: 't4', name: 'Prof. Ricardo Almeida', subjectIds: ['port', 'lit'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableDays: [0] }) },
-    { id: 't13', name: 'Profa. Patrícia Gomes', subjectIds: ['red'], maxWeeklyLessons: 20, availability: makeAvailability(5, totalP, { unavailableDays: [4] }) },
+    { id: 't13', name: 'Profa. Patrícia Gomes', subjectIds: ['red'], maxWeeklyLessons: 20, availability: makeAvailability(5, totalP, { unavailableDays: [0] }) },
     { id: 't5', name: 'Profa. Fernanda Costa', subjectIds: ['cien', 'bio'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableSlots: [[0, 0], [2, 0]], unavailablePeriods: [7, 8] }) },
     { id: 't6', name: 'Prof. Marcelo Duarte', subjectIds: ['bio', 'quim'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableDays: [2] }) },
     { id: 't7', name: 'Prof. Lucas Ferreira', subjectIds: ['fis', 'fil'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableSlots: [[0, 6], [4, 6]] }) },
@@ -254,14 +254,16 @@ export function createSampleSchoolData(): TimetableData {
     makeEM3('c_3em', '3ª Série EM'),
   ];
 
-  const base: TimetableData = applyEm3TuesdayAfternoonRule({
-    school,
-    subjects,
-    teachers,
-    classes,
-    schedule: createEmptySchedule(classes, school.days.length, totalP),
-    unplaced: [],
-  });
+  const base: TimetableData = apply9AnoRedacaoRule(
+    applyEm3TuesdayAfternoonRule({
+      school,
+      subjects,
+      teachers,
+      classes,
+      schedule: createEmptySchedule(classes, school.days.length, totalP),
+      unplaced: [],
+    }),
+  );
 
   const generated = generateTimetable(base, {
     keepLocked: true,
@@ -364,6 +366,151 @@ export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData
 
   return {
     ...data,
+    classes,
+    schedule,
+  };
+}
+
+export function apply9AnoRedacaoRule(data: TimetableData): TimetableData {
+  const numDays = data.school.days.length;
+  const morningMax = data.school.maxPeriods;
+  const afternoonMax = data.school.afternoonMaxPeriods || 0;
+  const totalPeriods = morningMax + afternoonMax;
+  const targetPeriod = 4; // 5ª Aula (0-indexed)
+
+  const quiIdxFound = data.school.days.findIndex((d) => /quint/i.test(d));
+  const sexIdxFound = data.school.days.findIndex((d) => /sext/i.test(d));
+  const quiIdx = quiIdxFound >= 0 ? quiIdxFound : 3;
+  const sexIdx = sexIdxFound >= 0 ? sexIdxFound : 4;
+
+  if (numDays <= Math.max(quiIdx, sexIdx) || morningMax <= targetPeriod) return data;
+
+  const redSubjIds = new Set(
+    data.subjects
+      .filter((s) => s.id === 'red' || /reda[cç][aã]o/i.test(s.name))
+      .map((s) => s.id),
+  );
+  if (redSubjIds.size === 0) return data;
+
+  const schedule: TimetableData['schedule'] = {};
+  for (const cls of data.classes) {
+    const src = data.schedule[cls.id];
+    schedule[cls.id] = Array.from({ length: numDays }, (_, d) =>
+      Array.from({ length: totalPeriods }, (_, p) => {
+        const cell = src?.[d]?.[p] ?? null;
+        return cell ? { ...cell } : null;
+      }),
+    );
+  }
+
+  const teachers = data.teachers.map((t) => {
+    const availability = t.availability.map((row) => [...row]);
+    let segmentAvailability: Teacher['segmentAvailability'];
+    if (t.segmentAvailability) {
+      segmentAvailability = {};
+      for (const seg of ['Fundamental II', 'Ensino Médio'] as const) {
+        if (t.segmentAvailability[seg]) {
+          segmentAvailability[seg] = t.segmentAvailability[seg]!.map((row) => [...row]);
+        }
+      }
+    }
+    return {
+      ...t,
+      availability,
+      ...(segmentAvailability ? { segmentAvailability } : {}),
+    };
+  });
+
+  const usedTeacherSlots = new Set<string>();
+
+  const classes = data.classes.map((cls) => {
+    const is9Ano = cls.id === 'c_9a' || /(?:^|\s)9[ºo°]/i.test(cls.name);
+    if (!is9Ano) return cls;
+
+    const redItem = cls.curriculum.find((it) => redSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
+    if (!redItem || !redItem.teacherId) return cls;
+
+    const targetDays = [quiIdx, sexIdx].slice(0, Math.min(2, redItem.weeklyLessons));
+    if (targetDays.length === 0) return cls;
+
+    const grid = schedule[cls.id];
+    const teacher = teachers.find((t) => t.id === redItem.teacherId);
+
+    // Ensure class has at least 5 morning periods on Thursday and Friday
+    const dailyPeriods = Array.from({ length: numDays }, (_, d) => {
+      const current = Array.isArray(cls.dailyPeriods) && cls.dailyPeriods[d] !== undefined
+        ? cls.dailyPeriods[d]
+        : cls.periodsPerDay;
+      if (targetDays.includes(d)) return Math.max(current, targetPeriod + 1);
+      return current;
+    });
+
+    // Clear previous placements of Redação in this 9º Ano class so it doesn't duplicate
+    for (let d = 0; d < numDays; d++) {
+      for (let p = 0; p < totalPeriods; p++) {
+        const cell = grid[d][p];
+        if (!cell) continue;
+        if (cell.curriculumId === redItem.id || cell.subjectId === redItem.subjectId) {
+          grid[d][p] = null;
+        }
+      }
+    }
+
+    let lockedCount = 0;
+    for (const day of targetDays) {
+      const slotKey = `${redItem.teacherId}_${day}_${targetPeriod}`;
+
+      // Check if another class already holds this teacher in this exact slot
+      let blockedByOtherLock = false;
+      for (const other of data.classes) {
+        if (other.id === cls.id) continue;
+        const otherCell = schedule[other.id]?.[day]?.[targetPeriod];
+        if (otherCell && otherCell.teacherId === redItem.teacherId) {
+          if (otherCell.locked) {
+            blockedByOtherLock = true;
+          } else {
+            schedule[other.id][day][targetPeriod] = null;
+          }
+        }
+      }
+      if (blockedByOtherLock || usedTeacherSlots.has(slotKey)) continue;
+
+      // Ensure teacher availability allows this locked slot (only upgrade 'unavailable' -> 'available')
+      if (teacher) {
+        if (teacher.availability[day]?.[targetPeriod] === 'unavailable') {
+          teacher.availability[day][targetPeriod] = 'available';
+        }
+        const segGrid = teacher.segmentAvailability?.[cls.segment];
+        if (segGrid?.[day]?.[targetPeriod] === 'unavailable') {
+          segGrid[day][targetPeriod] = 'available';
+        }
+      }
+
+      grid[day][targetPeriod] = {
+        subjectId: redItem.subjectId,
+        teacherId: redItem.teacherId,
+        curriculumId: redItem.id,
+        locked: true,
+      };
+      usedTeacherSlots.add(slotKey);
+      lockedCount++;
+    }
+
+    const curriculum =
+      lockedCount >= 2 && redItem.weeklyLessons === 2 && redItem.doubleMode === 'prefer'
+        ? cls.curriculum.map((it) => (it.id === redItem.id ? { ...it, doubleMode: 'neutral' as const } : it))
+        : cls.curriculum;
+
+    return {
+      ...cls,
+      dailyPeriods,
+      curriculum,
+    };
+  });
+
+  return {
+    ...data,
+    teachers,
     classes,
     schedule,
   };

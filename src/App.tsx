@@ -9,6 +9,7 @@ import { TeachersView } from './components/TeachersView';
 import { Topbar } from './components/Topbar';
 import {
   SUBJECT_COLORS,
+  apply9AnoRedacaoRule,
   applyEm3TuesdayAfternoonRule,
   createBlankSchoolData,
   createDefaultAfternoonPeriods,
@@ -47,6 +48,7 @@ import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/e
 const STORAGE_KEY = 'horario_escolar_react_v3';
 const BACKUP_STORAGE_KEY = 'horario_escolar_react_v3_backup';
 const EM3_TUE_MIG_KEY = 'horario_escolar_mig_em3_tue_v1';
+const MIG_9ANO_RED_KEY = 'horario_escolar_mig_9ano_red_v1';
 const THEME_KEY = 'horario_escolar_theme';
 
 function formatSaveTime(date = new Date()): string {
@@ -205,6 +207,7 @@ function loadInitialData(): TimetableData {
     if (isUntouchedOldDefaultSample(parsed)) {
       try {
         localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+        localStorage.setItem(MIG_9ANO_RED_KEY, '1');
       } catch {
         // ignore
       }
@@ -232,10 +235,32 @@ function loadInitialData(): TimetableData {
     } catch {
       // Never discard user data if optional migration fails
     }
+    try {
+      if (localStorage.getItem(MIG_9ANO_RED_KEY) !== '1') {
+        const migrated = normalizeData(apply9AnoRedacaoRule(normalized));
+        const val = validateInputs(migrated);
+        if (val.errors.length === 0) {
+          const gen = generateTimetable(migrated, {
+            keepLocked: true,
+            untilZeroUnplaced: true,
+            untilZeroGaps: true,
+            maxTimeMs: 4000,
+            seed: 2026,
+          });
+          normalized = { ...migrated, schedule: gen.schedule, unplaced: gen.unplaced };
+        } else {
+          normalized = migrated;
+        }
+        localStorage.setItem(MIG_9ANO_RED_KEY, '1');
+      }
+    } catch {
+      // Never discard user data if optional migration fails
+    }
     return normalized;
   }
   try {
     localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+    localStorage.setItem(MIG_9ANO_RED_KEY, '1');
   } catch {
     // ignore
   }
