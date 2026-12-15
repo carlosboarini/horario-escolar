@@ -45,8 +45,42 @@ import type { SolverWorkerRequest, SolverWorkerResponse } from './engine/solver.
 import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
 
 const STORAGE_KEY = 'horario_escolar_react_v3';
+const BACKUP_STORAGE_KEY = 'horario_escolar_react_v3_backup';
 const EM3_TUE_MIG_KEY = 'horario_escolar_mig_em3_tue_v1';
 const THEME_KEY = 'horario_escolar_theme';
+
+function formatSaveTime(date = new Date()): string {
+  const h = String(date.getHours()).padStart(2, '0');
+  const m = String(date.getMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+function persistTimetableToStorage(payload: TimetableData): boolean {
+  try {
+    const serialized = JSON.stringify(payload);
+    localStorage.setItem(STORAGE_KEY, serialized);
+    try {
+      localStorage.setItem(BACKUP_STORAGE_KEY, serialized);
+    } catch {
+      // secondary mirror is best-effort
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isUntouchedOldDefaultSample(parsed: TimetableData): boolean {
+  const oldIds = 'c_6a,c_7a,c_8a,c_9a,c_1em,c_2em,c_3em';
+  if (parsed.school?.name !== 'Colégio Horizonte') return false;
+  if (parsed.classes.map((c) => c.id).join(',') !== oldIds) return false;
+  if (parsed.teachers.length !== 13) return false;
+  return (
+    parsed.teachers[0]?.name === 'Prof. Carlos Mendes' &&
+    parsed.teachers[1]?.name === 'Profa. Ana Paula Silva' &&
+    parsed.teachers[2]?.name === 'Profa. Beatriz Oliveira'
+  );
+}
 
 function normalizeData(raw: TimetableData): TimetableData {
   const numDays = raw.school.days.length;
@@ -151,32 +185,54 @@ function normalizeData(raw: TimetableData): TimetableData {
   return { ...raw, school, teachers, classes, schedule };
 }
 
-function loadInitialData(): TimetableData {
+function tryReadStoredKey(key: string): TimetableData | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as TimetableData;
-      if (parsed && parsed.school && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
-        let normalized = normalizeData(parsed);
-        if (localStorage.getItem(EM3_TUE_MIG_KEY) !== '1') {
-          normalized = normalizeData(applyEm3TuesdayAfternoonRule(normalized));
-          const val = validateInputs(normalized);
-          if (val.errors.length === 0) {
-            const gen = generateTimetable(normalized, {
-              keepLocked: true,
-              untilZeroUnplaced: true,
-              maxTimeMs: 4000,
-              seed: 2026,
-            });
-            normalized = { ...normalized, schedule: gen.schedule, unplaced: gen.unplaced };
-          }
-          localStorage.setItem(EM3_TUE_MIG_KEY, '1');
-        }
-        return normalized;
-      }
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as TimetableData;
+    if (parsed && parsed.school && Array.isArray(parsed.classes) && Array.isArray(parsed.teachers)) {
+      return parsed;
     }
   } catch {
-    // fallback to sample
+    // ignore corrupt entry
+  }
+  return null;
+}
+
+function loadInitialData(): TimetableData {
+  const parsed = tryReadStoredKey(STORAGE_KEY) ?? tryReadStoredKey(BACKUP_STORAGE_KEY);
+  if (parsed) {
+    if (isUntouchedOldDefaultSample(parsed)) {
+      try {
+        localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+      } catch {
+        // ignore
+      }
+      return createSampleSchoolData();
+    }
+    let normalized = normalizeData(parsed);
+    try {
+      if (localStorage.getItem(EM3_TUE_MIG_KEY) !== '1') {
+        const migrated = normalizeData(applyEm3TuesdayAfternoonRule(normalized));
+        const val = validateInputs(migrated);
+        if (val.errors.length === 0) {
+          const gen = generateTimetable(migrated, {
+            keepLocked: true,
+            untilZeroUnplaced: true,
+            untilZeroGaps: true,
+            maxTimeMs: 4000,
+            seed: 2026,
+          });
+          normalized = { ...migrated, schedule: gen.schedule, unplaced: gen.unplaced };
+        } else {
+          normalized = migrated;
+        }
+        localStorage.setItem(EM3_TUE_MIG_KEY, '1');
+      }
+    } catch {
+      // Never discard user data if optional migration fails
+    }
+    return normalized;
   }
   try {
     localStorage.setItem(EM3_TUE_MIG_KEY, '1');
@@ -189,9 +245,17 @@ function loadInitialData(): TimetableData {
 export default function App() {
   const [data, setData] = useState<TimetableData>(loadInitialData);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === 'dark' ? 'dark' : 'light';
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      return saved === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
   });
+  const [saveStatus, setSaveStatus] = useState<{ ok: boolean; time: string }>(() => ({
+    ok: true,
+    time: formatSaveTime(),
+  }));
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('grade');
   const [gradeMode, setGradeMode] = useState<GradeViewMode>('class');
@@ -213,6 +277,7 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const runIdRef = useRef<number>(0);
+  const latestDataRef = useRef<TimetableData>(data);
 
   const isGenerating = solverProgress !== null;
 
@@ -242,12 +307,31 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch {
-      // ignore
-    }
+    latestDataRef.current = data;
+    const ok = persistTimetableToStorage(data);
+    const time = formatSaveTime();
+    const timer = window.setTimeout(() => {
+      setSaveStatus({ ok, time });
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [data]);
+
+  useEffect(() => {
+    const flushNow = () => {
+      persistTimetableToStorage(latestDataRef.current);
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, []);
 
   const validation = useMemo(() => validateInputs(data), [data]);
   const evaluation = useMemo(() => evaluateSchedule(data, data.schedule), [data]);
@@ -695,6 +779,7 @@ export default function App() {
             schoolName={data.school.name}
             theme={theme}
             isGenerating={isGenerating}
+            saveStatus={saveStatus}
             onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
             onGenerate={handleGenerate}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -814,7 +899,19 @@ export default function App() {
               <SettingsView
                 data={data}
                 onUpdateSchool={handleUpdateSchool}
+                onExportJSON={() => {
+                  exportBackupJSON(data);
+                  showToast('Backup JSON exportado.', 'success');
+                }}
+                onImportJSON={handleImportJSON}
                 onRestoreSample={() => {
+                  if (
+                    !window.confirm(
+                      'Restaurar a escola exemplo (Colégio Horizonte)? Isso substituirá os professores, disponibilidades e turmas atuais.',
+                    )
+                  ) {
+                    return;
+                  }
                   const sample = createSampleSchoolData();
                   setData(sample);
                   setSelectedClassId(sample.classes[0]?.id ?? '');
@@ -824,6 +921,13 @@ export default function App() {
                   showToast('Escola exemplo (Colégio Horizonte) restaurada.', 'success');
                 }}
                 onStartBlank={() => {
+                  if (
+                    !window.confirm(
+                      'Apagar todas as turmas e professores para começar do zero? Recomendamos salvar um backup (.json) antes.',
+                    )
+                  ) {
+                    return;
+                  }
                   const blank = createBlankSchoolData();
                   setData(blank);
                   setSelectedClassId('');

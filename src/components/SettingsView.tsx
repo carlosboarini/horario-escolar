@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { RotateCcw, Trash2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { FileJson, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { getSegmentSchedule } from '../engine/solver';
 import type { SchoolConfig, SegmentType, SolverWeights, TimetableData } from '../types/timetable';
 
@@ -8,6 +8,8 @@ interface SettingsViewProps {
   onUpdateSchool: (updater: (sc: SchoolConfig) => SchoolConfig) => void;
   onRestoreSample: () => void;
   onStartBlank: () => void;
+  onExportJSON: () => void;
+  onImportJSON: (file: File) => void;
 }
 
 function addMinutesToTime(hhmm: string, mins: number): string {
@@ -24,8 +26,11 @@ export function SettingsView({
   onUpdateSchool,
   onRestoreSample,
   onStartBlank,
+  onExportJSON,
+  onImportJSON,
 }: SettingsViewProps) {
   const [activeSeg, setActiveSeg] = useState<SegmentType>('Fundamental II');
+  const fileRef = useRef<HTMLInputElement>(null);
   const sc = data.school;
   const w = sc.weights;
   const segCfg = getSegmentSchedule(sc, activeSeg);
@@ -384,13 +389,44 @@ export function SettingsView({
         </section>
 
         <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <strong style={{ fontSize: 15 }}>Dados Salvos &amp; Reinicialização</strong>
+          <strong style={{ fontSize: 15 }}>Dados Salvos, Backup &amp; Reinicialização</strong>
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            Todas as alterações são gravadas automaticamente no navegador. Você pode restaurar o
-            modelo completo do Colégio Horizonte ou limpar turmas e professores para montar sua
-            escola do zero.
+            Todas as alterações são gravadas automaticamente no navegador atual (com cópia de segurança local).
+            Para não perder seu trabalho ao trocar de computador/navegador ou limpar o cache, salve um arquivo de
+            backup <strong>(.json)</strong>.
           </p>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={onExportJSON}>
+              <FileJson size={14} /> Salvar Backup (.json)
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => fileRef.current?.click()}
+            >
+              <Upload size={14} /> Carregar Backup (.json)
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onImportJSON(file);
+                e.target.value = '';
+              }}
+            />
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              gap: 8,
+              flexWrap: 'wrap',
+              paddingTop: 8,
+              borderTop: '1px solid var(--border-subtle)',
+            }}
+          >
             <button type="button" className="btn btn-sm" onClick={onRestoreSample}>
               <RotateCcw size={14} /> Restaurar Escola Exemplo
             </button>

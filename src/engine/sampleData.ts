@@ -141,9 +141,9 @@ export function createSampleSchoolData(): TimetableData {
   const subjects = createDefaultSubjects();
 
   const teachers: Teacher[] = [
-    { id: 't1', name: 'Prof. Carlos Mendes', subjectIds: ['mat'], maxWeeklyLessons: 24, availability: makeAvailability(5, totalP, { unavailablePeriods: [6, 7, 8], preferNotSlots: [[4, 4]] }) },
+    { id: 't1', name: 'Prof. Carlos Mendes', subjectIds: ['mat'], maxWeeklyLessons: 26, availability: makeAvailability(5, totalP, { unavailablePeriods: [6, 7, 8], preferNotSlots: [[4, 4]] }) },
     { id: 't2', name: 'Profa. Ana Paula Silva', subjectIds: ['mat'], maxWeeklyLessons: 20, availability: makeAvailability(5, totalP, { unavailableDays: [4] }) },
-    { id: 't3', name: 'Profa. Beatriz Oliveira', subjectIds: ['port'], maxWeeklyLessons: 24, availability: makeAvailability(5, totalP, { unavailablePeriods: [6, 7, 8], preferNotSlots: [[0, 0]] }) },
+    { id: 't3', name: 'Profa. Beatriz Oliveira', subjectIds: ['port'], maxWeeklyLessons: 26, availability: makeAvailability(5, totalP, { unavailablePeriods: [6, 7, 8], preferNotSlots: [[0, 0]] }) },
     { id: 't4', name: 'Prof. Ricardo Almeida', subjectIds: ['port', 'lit'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableDays: [0] }) },
     { id: 't13', name: 'Profa. Patrícia Gomes', subjectIds: ['red'], maxWeeklyLessons: 20, availability: makeAvailability(5, totalP, { unavailableDays: [4] }) },
     { id: 't5', name: 'Profa. Fernanda Costa', subjectIds: ['cien', 'bio'], maxWeeklyLessons: 22, availability: makeAvailability(5, totalP, { unavailableSlots: [[0, 0], [2, 0]], unavailablePeriods: [7, 8] }) },
@@ -245,6 +245,7 @@ export function createSampleSchoolData(): TimetableData {
 
   const classes: SchoolClass[] = [
     makeFund2('c_6a', '6º Ano A'),
+    makeFund2('c_6b', '6º Ano B'),
     makeFund2('c_7a', '7º Ano A'),
     makeFund2('c_8a', '8º Ano A'),
     makeFund2('c_9a', '9º Ano A'),
@@ -262,7 +263,13 @@ export function createSampleSchoolData(): TimetableData {
     unplaced: [],
   });
 
-  const generated = generateTimetable(base, { keepLocked: true, seed: 2026 });
+  const generated = generateTimetable(base, {
+    keepLocked: true,
+    untilZeroUnplaced: true,
+    untilZeroGaps: true,
+    maxTimeMs: 5000,
+    seed: 2026,
+  });
   base.schedule = generated.schedule;
   base.unplaced = generated.unplaced;
   return base;

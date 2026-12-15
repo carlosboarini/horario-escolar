@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
   Download,
   FileJson,
   FileSpreadsheet,
@@ -7,6 +9,7 @@ import {
   Menu,
   Moon,
   Printer,
+  Save,
   Sparkles,
   Sun,
   Upload,
@@ -18,6 +21,7 @@ interface TopbarProps {
   schoolName: string;
   theme: 'light' | 'dark';
   isGenerating: boolean;
+  saveStatus: { ok: boolean; time: string };
   onToggleTheme: () => void;
   onGenerate: () => void;
   onOpenMobileMenu: () => void;
@@ -41,6 +45,7 @@ export function Topbar({
   schoolName,
   theme,
   isGenerating,
+  saveStatus,
   onToggleTheme,
   onGenerate,
   onOpenMobileMenu,
@@ -79,6 +84,18 @@ export function Topbar({
         <span className="pill pill-neutral" style={{ display: 'inline-flex' }}>
           {schoolName || 'Minha Escola'}
         </span>
+        <span
+          className={`pill tabular ${saveStatus.ok ? 'pill-success' : 'pill-danger'}`}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 }}
+          title={
+            saveStatus.ok
+              ? 'Alterações salvas automaticamente neste navegador. Use "Backup" para guardar em arquivo (.json) e abrir em outro computador.'
+              : 'O navegador bloqueou o salvamento local (ex.: aba anônima ou armazenamento cheio). Use o botão "Backup" para salvar em arquivo (.json).'
+          }
+        >
+          {saveStatus.ok ? <Check size={12} /> : <AlertTriangle size={12} />}
+          <span>{saveStatus.ok ? `Salvo ${saveStatus.time}` : 'Erro ao salvar'}</span>
+        </span>
       </div>
 
       <div className="topbar-actions">
@@ -90,6 +107,16 @@ export function Topbar({
           aria-label={theme === 'light' ? 'Ativar modo escuro' : 'Ativar modo claro'}
         >
           {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+        </button>
+
+        <button
+          type="button"
+          className="btn"
+          onClick={onExportJSON}
+          title="Baixar arquivo de backup (.json) com todos os professores, disponibilidades, turmas e grade"
+        >
+          <Save size={15} />
+          <span>Backup</span>
         </button>
 
         <div className="dropdown-wrap" ref={dropRef}>
