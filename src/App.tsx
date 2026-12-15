@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ClassesView } from './components/ClassesView';
+import { GitHubSyncModal, type GitHubSyncState } from './components/GitHubSyncModal';
 import { PrintSheet } from './components/PrintSheet';
 import { ScheduleView } from './components/ScheduleView';
 import { SettingsView } from './components/SettingsView';
@@ -44,6 +45,16 @@ import type {
 } from './types/timetable';
 import type { SolverWorkerRequest, SolverWorkerResponse } from './engine/solver.worker';
 import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
+import {
+  clearGitHubSyncConfig,
+  formatSyncTimestamp,
+  loadDataFromGitHubGist,
+  loadGitHubSyncConfig,
+  saveDataToGitHubGist,
+  saveGitHubSyncConfig,
+  verifyGitHubToken,
+  type GitHubSyncConfig,
+} from './utils/githubSync';
 
 const STORAGE_KEY = 'horario_escolar_react_v3';
 const BACKUP_STORAGE_KEY = 'horario_escolar_react_v3_backup';
@@ -298,11 +309,20 @@ export default function App() {
   const [undoStack, setUndoStack] = useState<TimetableGrid[]>([]);
   const [lastGenMs, setLastGenMs] = useState<number | null>(null);
   const [printMode, setPrintMode] = useState<PrintMode>('current');
+  const [githubConfig, setGithubConfig] = useState<GitHubSyncConfig>(loadGitHubSyncConfig);
+  const [githubSyncState, setGithubSyncState] = useState<GitHubSyncState>(() => ({
+    status: loadGitHubSyncConfig().lastSyncedAt ? 'synced' : 'idle',
+    dirty: false,
+  }));
+  const [githubModalOpen, setGithubModalOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'success' | 'warning' | 'danger' } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const runIdRef = useRef<number>(0);
   const latestDataRef = useRef<TimetableData>(data);
+  const githubConfigRef = useRef<GitHubSyncConfig>(githubConfig);
+  const didMountRef = useRef<boolean>(false);
+  const skipNextCloudSyncRef = useRef<boolean>(false);
 
   const isGenerating = solverProgress !== null;
 
@@ -314,6 +334,163 @@ export default function App() {
     },
     [],
   );
+
+  useEffect(() => {
+    githubConfigRef.current = githubConfig;
+  }, [githubConfig]);
+
+  const performGitHubSave = useCallback(
+    async (cfg: GitHubSyncConfig, payload: TimetableData, silent = false): Promise<boolean> => {
+      setGithubSyncState({ status: 'syncing', dirty: true });
+      try {
+        const result = await saveDataToGitHubGist(cfg, payload);
+        const nextCfg: GitHubSyncConfig = {
+          ...cfg,
+          gistId: result.gistId,
+          gistUrl: result.gistUrl,
+          lastSyncedAt: result.savedAt,
+        };
+        saveGitHubSyncConfig(nextCfg);
+        githubConfigRef.current = nextCfg;
+        setGithubConfig(nextCfg);
+        setGithubSyncState({ status: 'synced', dirty: false });
+        if (!silent) {
+          showToast(
+            result.created
+              ? 'Gist privado criado e dados salvos no GitHub com sucesso!'
+              : 'Dados salvos no GitHub Gist privado.',
+            'success',
+          );
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao salvar no GitHub.';
+        setGithubSyncState({ status: 'error', dirty: true, errorMessage: msg });
+        showToast(msg, 'danger');
+        return false;
+      }
+    },
+    [showToast],
+  );
+
+  const handleConnectAndSaveGitHub = useCallback(
+    async (token: string, gistId: string, autoSync: boolean): Promise<boolean> => {
+      setGithubSyncState({ status: 'syncing', dirty: true });
+      try {
+        const { username } = await verifyGitHubToken(token);
+        const nextCfg: GitHubSyncConfig = {
+          token: token.trim(),
+          gistId: gistId.trim(),
+          autoSync,
+          username,
+        };
+        return await performGitHubSave(nextCfg, latestDataRef.current, false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Não foi possível validar o token do GitHub.';
+        setGithubSyncState({ status: 'error', dirty: true, errorMessage: msg });
+        showToast(msg, 'danger');
+        return false;
+      }
+    },
+    [performGitHubSave, showToast],
+  );
+
+  const handleConnectAndLoadGitHub = useCallback(
+    async (token: string, gistId: string, autoSync: boolean): Promise<boolean> => {
+      setGithubSyncState({ status: 'syncing', dirty: false });
+      try {
+        const { username } = await verifyGitHubToken(token);
+        const loaded = await loadDataFromGitHubGist({
+          token: token.trim(),
+          gistId: gistId.trim(),
+          autoSync,
+          username,
+        });
+        const savedLabel = formatSyncTimestamp(loaded.savedAt);
+        const confirmMsg = `Encontrado backup privado de "${loaded.data.school.name || 'Minha Escola'}"${
+          savedLabel ? ` (salvo em ${savedLabel})` : ''
+        } com ${loaded.data.teachers.length} professores e ${loaded.data.classes.length} turmas.\n\nDeseja substituir os dados atuais deste navegador por este backup do GitHub?`;
+        if (!window.confirm(confirmMsg)) {
+          setGithubSyncState({
+            status: githubConfigRef.current.lastSyncedAt ? 'synced' : 'idle',
+            dirty: false,
+          });
+          return false;
+        }
+        const normalized = normalizeData(loaded.data);
+        skipNextCloudSyncRef.current = true;
+        setData(normalized);
+        setSelectedClassId(normalized.classes[0]?.id ?? '');
+        setSelectedTeacherId(normalized.teachers[0]?.id ?? '');
+        setUndoStack([]);
+        const nextCfg: GitHubSyncConfig = {
+          token: token.trim(),
+          gistId: loaded.gistId,
+          gistUrl: loaded.gistUrl,
+          autoSync,
+          username,
+          lastSyncedAt: loaded.savedAt,
+        };
+        saveGitHubSyncConfig(nextCfg);
+        githubConfigRef.current = nextCfg;
+        setGithubConfig(nextCfg);
+        setGithubSyncState({ status: 'synced', dirty: false });
+        showToast('Dados carregados do GitHub Gist privado com sucesso!', 'success');
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao carregar dados do GitHub.';
+        setGithubSyncState({ status: 'error', dirty: false, errorMessage: msg });
+        showToast(msg, 'danger');
+        return false;
+      }
+    },
+    [showToast],
+  );
+
+  const handleSaveGitHubNow = useCallback(async (): Promise<boolean> => {
+    const cfg = githubConfigRef.current;
+    if (!cfg.token.trim()) {
+      setGithubModalOpen(true);
+      return false;
+    }
+    return performGitHubSave(cfg, latestDataRef.current, false);
+  }, [performGitHubSave]);
+
+  const handleLoadGitHubNow = useCallback(async (): Promise<boolean> => {
+    const cfg = githubConfigRef.current;
+    if (!cfg.token.trim()) {
+      setGithubModalOpen(true);
+      return false;
+    }
+    return handleConnectAndLoadGitHub(cfg.token, cfg.gistId, cfg.autoSync);
+  }, [handleConnectAndLoadGitHub]);
+
+  const handleToggleGitHubAutoSync = useCallback(
+    (enabled: boolean) => {
+      setGithubConfig((prev) => {
+        const next = { ...prev, autoSync: enabled };
+        saveGitHubSyncConfig(next);
+        githubConfigRef.current = next;
+        return next;
+      });
+      showToast(
+        enabled
+          ? 'Salvamento automático no GitHub ativado.'
+          : 'Salvamento automático no GitHub desativado (use o botão "Salvar no GitHub" quando quiser enviar).',
+        'info',
+      );
+    },
+    [showToast],
+  );
+
+  const handleDisconnectGitHub = useCallback(() => {
+    clearGitHubSyncConfig();
+    const empty: GitHubSyncConfig = { token: '', gistId: '', autoSync: true };
+    githubConfigRef.current = empty;
+    setGithubConfig(empty);
+    setGithubSyncState({ status: 'idle', dirty: false });
+    showToast('Navegador desconectado do GitHub. Seu Gist privado continua salvo lá.', 'info');
+  }, [showToast]);
 
   useEffect(() => {
     return () => {
@@ -340,6 +517,36 @@ export default function App() {
     }, 0);
     return () => window.clearTimeout(timer);
   }, [data]);
+
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    if (skipNextCloudSyncRef.current) {
+      skipNextCloudSyncRef.current = false;
+      return;
+    }
+    const cfg = githubConfigRef.current;
+    if (!cfg.token.trim()) return;
+
+    const dirtyTimer = window.setTimeout(() => {
+      setGithubSyncState((prev) => ({ ...prev, dirty: true }));
+    }, 0);
+
+    if (!cfg.autoSync) {
+      return () => window.clearTimeout(dirtyTimer);
+    }
+
+    const syncTimer = window.setTimeout(() => {
+      void performGitHubSave(githubConfigRef.current, latestDataRef.current, true);
+    }, 2500);
+
+    return () => {
+      window.clearTimeout(dirtyTimer);
+      window.clearTimeout(syncTimer);
+    };
+  }, [data, performGitHubSave]);
 
   useEffect(() => {
     const flushNow = () => {
@@ -805,6 +1012,10 @@ export default function App() {
             theme={theme}
             isGenerating={isGenerating}
             saveStatus={saveStatus}
+            githubConfig={githubConfig}
+            githubSyncState={githubSyncState}
+            onOpenGitHubSync={() => setGithubModalOpen(true)}
+            onQuickSaveGitHub={() => void handleSaveGitHubNow()}
             onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
             onGenerate={handleGenerate}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -923,6 +1134,12 @@ export default function App() {
             {activeTab === 'config' && (
               <SettingsView
                 data={data}
+                githubConfig={githubConfig}
+                githubSyncState={githubSyncState}
+                onOpenGitHubSync={() => setGithubModalOpen(true)}
+                onSaveGitHubNow={handleSaveGitHubNow}
+                onLoadGitHubNow={handleLoadGitHubNow}
+                onToggleGitHubAutoSync={handleToggleGitHubAutoSync}
                 onUpdateSchool={handleUpdateSchool}
                 onExportJSON={() => {
                   exportBackupJSON(data);
@@ -966,6 +1183,21 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {githubModalOpen && (
+        <GitHubSyncModal
+          open={githubModalOpen}
+          config={githubConfig}
+          syncState={githubSyncState}
+          onClose={() => setGithubModalOpen(false)}
+          onConnectAndSave={handleConnectAndSaveGitHub}
+          onConnectAndLoad={handleConnectAndLoadGitHub}
+          onSaveNow={handleSaveGitHubNow}
+          onLoadNow={handleLoadGitHubNow}
+          onToggleAutoSync={handleToggleGitHubAutoSync}
+          onDisconnect={handleDisconnectGitHub}
+        />
+      )}
 
       <PrintSheet
         data={data}

@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Cloud,
+  CloudOff,
+  CloudUpload,
   Download,
   FileJson,
   FileSpreadsheet,
@@ -15,6 +18,8 @@ import {
   Upload,
 } from 'lucide-react';
 import type { ActiveTab, PrintMode } from '../types/timetable';
+import { formatSyncTimestamp, type GitHubSyncConfig } from '../utils/githubSync';
+import type { GitHubSyncState } from './GitHubSyncModal';
 
 interface TopbarProps {
   activeTab: ActiveTab;
@@ -22,6 +27,10 @@ interface TopbarProps {
   theme: 'light' | 'dark';
   isGenerating: boolean;
   saveStatus: { ok: boolean; time: string };
+  githubConfig: GitHubSyncConfig;
+  githubSyncState: GitHubSyncState;
+  onOpenGitHubSync: () => void;
+  onQuickSaveGitHub: () => void;
   onToggleTheme: () => void;
   onGenerate: () => void;
   onOpenMobileMenu: () => void;
@@ -46,6 +55,10 @@ export function Topbar({
   theme,
   isGenerating,
   saveStatus,
+  githubConfig,
+  githubSyncState,
+  onOpenGitHubSync,
+  onQuickSaveGitHub,
   onToggleTheme,
   onGenerate,
   onOpenMobileMenu,
@@ -59,6 +72,11 @@ export function Topbar({
   const dropRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const isGitHubConnected = Boolean(githubConfig.token.trim());
+  const isGitHubSyncing = githubSyncState.status === 'syncing';
+  const isGitHubError = githubSyncState.status === 'error';
+  const lastGitHubTime = formatSyncTimestamp(githubConfig.lastSyncedAt);
+
   useEffect(() => {
     const handleClick = (e: MouseEvent) => {
       if (dropRef.current && !dropRef.current.contains(e.target as Node)) {
@@ -68,6 +86,14 @@ export function Topbar({
     document.addEventListener('mousedown', handleClick);
     return () => document.removeEventListener('mousedown', handleClick);
   }, []);
+
+  const handleGitHubButtonClick = () => {
+    if (!isGitHubConnected || isGitHubError || !githubSyncState.dirty) {
+      onOpenGitHubSync();
+    } else {
+      onQuickSaveGitHub();
+    }
+  };
 
   return (
     <header className="topbar no-print">
@@ -89,8 +115,8 @@ export function Topbar({
           style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5 }}
           title={
             saveStatus.ok
-              ? 'Alterações salvas automaticamente neste navegador. Use "Backup" para guardar em arquivo (.json) e abrir em outro computador.'
-              : 'O navegador bloqueou o salvamento local (ex.: aba anônima ou armazenamento cheio). Use o botão "Backup" para salvar em arquivo (.json).'
+              ? 'Alterações salvas automaticamente neste navegador. Use "Salvar no GitHub" para guardar na nuvem privada ou "Backup" para arquivo (.json).'
+              : 'O navegador bloqueou o salvamento local (ex.: aba anônima ou armazenamento cheio). Use "Salvar no GitHub" ou "Backup".'
           }
         >
           {saveStatus.ok ? <Check size={12} /> : <AlertTriangle size={12} />}
@@ -107,6 +133,51 @@ export function Topbar({
           aria-label={theme === 'light' ? 'Ativar modo escuro' : 'Ativar modo claro'}
         >
           {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
+        </button>
+
+        <button
+          type="button"
+          className="btn"
+          disabled={isGitHubSyncing}
+          onClick={handleGitHubButtonClick}
+          style={
+            isGitHubError
+              ? { borderColor: 'var(--danger)', color: 'var(--danger)' }
+              : isGitHubConnected && !githubSyncState.dirty
+                ? { borderColor: 'var(--success)', color: 'var(--success)' }
+                : undefined
+          }
+          title={
+            !isGitHubConnected
+              ? 'Conectar ao GitHub para salvar os dados atuais e futuras edições em um Gist privado na nuvem'
+              : isGitHubError
+                ? `Erro ao sincronizar com GitHub: ${githubSyncState.errorMessage || 'clique para ver detalhes'}`
+                : githubSyncState.dirty
+                  ? 'Clique para enviar as alterações recentes para o seu Gist privado no GitHub'
+                  : `Sincronizado com GitHub Gist privado${lastGitHubTime ? ` (${lastGitHubTime})` : ''}. Clique para gerenciar ou carregar de outro computador.`
+          }
+        >
+          {isGitHubSyncing ? (
+            <>
+              <Loader2 size={15} className="spin" />
+              <span>Salvando...</span>
+            </>
+          ) : isGitHubError ? (
+            <>
+              <CloudOff size={15} />
+              <span>Erro GitHub</span>
+            </>
+          ) : isGitHubConnected && !githubSyncState.dirty ? (
+            <>
+              <Cloud size={15} />
+              <span className="tabular">{lastGitHubTime ? `GitHub ${lastGitHubTime}` : 'GitHub OK'}</span>
+            </>
+          ) : (
+            <>
+              <CloudUpload size={15} />
+              <span>Salvar no GitHub</span>
+            </>
+          )}
         </button>
 
         <button

@@ -1,10 +1,30 @@
 import { useRef, useState } from 'react';
-import { FileJson, RotateCcw, Trash2, Upload } from 'lucide-react';
+import {
+  Check,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
+  ExternalLink,
+  FileJson,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { getSegmentSchedule } from '../engine/solver';
 import type { SchoolConfig, SegmentType, SolverWeights, TimetableData } from '../types/timetable';
+import { formatSyncTimestamp, type GitHubSyncConfig } from '../utils/githubSync';
+import type { GitHubSyncState } from './GitHubSyncModal';
 
 interface SettingsViewProps {
   data: TimetableData;
+  githubConfig: GitHubSyncConfig;
+  githubSyncState: GitHubSyncState;
+  onOpenGitHubSync: () => void;
+  onSaveGitHubNow: () => Promise<boolean>;
+  onLoadGitHubNow: () => Promise<boolean>;
+  onToggleGitHubAutoSync: (enabled: boolean) => void;
   onUpdateSchool: (updater: (sc: SchoolConfig) => SchoolConfig) => void;
   onRestoreSample: () => void;
   onStartBlank: () => void;
@@ -23,6 +43,12 @@ function addMinutesToTime(hhmm: string, mins: number): string {
 
 export function SettingsView({
   data,
+  githubConfig,
+  githubSyncState,
+  onOpenGitHubSync,
+  onSaveGitHubNow,
+  onLoadGitHubNow,
+  onToggleGitHubAutoSync,
   onUpdateSchool,
   onRestoreSample,
   onStartBlank,
@@ -34,6 +60,9 @@ export function SettingsView({
   const sc = data.school;
   const w = sc.weights;
   const segCfg = getSegmentSchedule(sc, activeSeg);
+  const isGitHubConnected = Boolean(githubConfig.token.trim());
+  const isGitHubBusy = githubSyncState.status === 'syncing';
+  const lastGitHubTime = formatSyncTimestamp(githubConfig.lastSyncedAt);
 
   const updateWeight = (key: keyof SolverWeights, value: number) => {
     onUpdateSchool((s) => ({ ...s, weights: { ...s.weights, [key]: value } }));
@@ -386,6 +415,110 @@ export function SettingsView({
               </label>
             ))}
           </div>
+        </section>
+
+        <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <strong style={{ fontSize: 15, display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Cloud size={16} /> Nuvem Privada (GitHub Gist)
+            </strong>
+            {isGitHubConnected ? (
+              <span className="pill pill-success" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Check size={12} /> Conectado{githubConfig.username ? ` (@${githubConfig.username})` : ''}
+              </span>
+            ) : (
+              <span className="pill pill-neutral" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Lock size={11} /> Não conectado
+              </span>
+            )}
+          </div>
+
+          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            Salve os professores, disponibilidades, turmas e grade atual em um <strong>Gist privado</strong> na
+            sua conta do GitHub. Assim seus dados ficam protegidos na nuvem e podem ser abertos em qualquer
+            computador.
+          </p>
+
+          {isGitHubConnected ? (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--text-muted)' }}>
+                <span>
+                  {lastGitHubTime
+                    ? `Último salvamento na nuvem: ${lastGitHubTime}`
+                    : 'Conectado — clique abaixo para salvar agora.'}
+                </span>
+                {githubConfig.gistUrl && (
+                  <a
+                    href={githubConfig.gistUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      color: 'var(--brand)',
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      fontWeight: 500,
+                    }}
+                  >
+                    <ExternalLink size={12} /> Ver Gist privado
+                  </a>
+                )}
+              </div>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: 12.5,
+                  cursor: 'pointer',
+                }}
+              >
+                <span>Salvar automaticamente no GitHub após editar</span>
+                <input
+                  type="checkbox"
+                  checked={githubConfig.autoSync}
+                  onChange={(e) => onToggleGitHubAutoSync(e.target.checked)}
+                  style={{ accentColor: 'var(--brand)', width: 16, height: 16, cursor: 'pointer' }}
+                />
+              </label>
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={isGitHubBusy}
+                  onClick={() => void onSaveGitHubNow()}
+                >
+                  {isGitHubBusy ? <Loader2 size={14} className="spin" /> : <CloudUpload size={14} />}
+                  <span>Salvar no GitHub agora</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={isGitHubBusy}
+                  onClick={() => void onLoadGitHubNow()}
+                >
+                  <CloudDownload size={14} /> Carregar do GitHub
+                </button>
+                <button type="button" className="btn btn-sm" onClick={onOpenGitHubSync}>
+                  Gerenciar conexão
+                </button>
+              </div>
+            </>
+          ) : (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-primary btn-sm" onClick={onOpenGitHubSync}>
+                <CloudUpload size={14} /> Conectar e Salvar no GitHub
+              </button>
+            </div>
+          )}
         </section>
 
         <section className="card card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
