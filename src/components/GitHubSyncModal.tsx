@@ -250,7 +250,7 @@ export function GitHubSyncModal({
               <div>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>Salvar automaticamente no GitHub</div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  Envia suas alterações automaticamente para o Gist privado após cada edição.
+                  Envia suas alterações para o Gist privado após cada edição e carrega a versão mais recente ao abrir o site em qualquer computador.
                 </div>
               </div>
               <input
@@ -335,6 +335,19 @@ export function GitHubSyncModal({
                 </li>
                 <li>Cole o código abaixo e clique em <strong>Conectar e Salvar Dados Atuais</strong>.</li>
               </ol>
+              <div
+                style={{
+                  marginTop: 2,
+                  paddingTop: 8,
+                  borderTop: '1px dashed var(--border-subtle)',
+                }}
+              >
+                <strong style={{ color: 'var(--text-primary)' }}>Em outro computador?</strong> Cole o{' '}
+                <strong>mesmo token</strong> e clique em <strong>Carregar do GitHub</strong>. Os dados da
+                nuvem serão baixados e passarão a ser os mesmos em todos os computadores. Se perder o token,
+                gere um novo: o backup é encontrado automaticamente. Guarde o token em um gerenciador de
+                senhas.
+              </div>
               <div>
                 <a
                   href={GITHUB_TOKEN_CREATE_URL}
@@ -427,9 +440,10 @@ export function GitHubSyncModal({
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
               <button
                 type="button"
-                className="btn btn-primary"
+                className="btn"
                 disabled={isBusy}
                 onClick={handleConnectSave}
+                title="Use no computador que já tem os dados corretos. Se já existir backup na nuvem, você escolhe entre carregá-lo ou substituí-lo."
               >
                 {isBusy ? <Loader2 size={15} className="spin" /> : <CloudUpload size={15} />}
                 <span>Conectar e Salvar Dados Atuais</span>
@@ -437,10 +451,10 @@ export function GitHubSyncModal({
 
               <button
                 type="button"
-                className="btn"
+                className="btn btn-primary"
                 disabled={isBusy}
                 onClick={handleConnectLoad}
-                title="Use esta opção ao abrir em outro computador para baixar o backup já salvo no GitHub"
+                title="Recomendado em outro computador: baixa o backup já salvo no GitHub sem sobrescrevê-lo"
               >
                 <CloudDownload size={15} />
                 <span>Carregar do GitHub</span>

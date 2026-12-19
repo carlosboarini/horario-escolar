@@ -3,6 +3,7 @@ import type { TimetableData } from '../types/timetable';
 export const GITHUB_SYNC_STORAGE_KEY = 'horario_escolar_github_sync_v1';
 export const GIST_FILENAME = 'horario-escolar-dados.json';
 export const GIST_DESCRIPTION = 'Horário Escolar — Backup Privado na Nuvem';
+export const CLOUD_PAYLOAD_VERSION = 2;
 export const GITHUB_TOKEN_CREATE_URL =
   'https://github.com/settings/tokens/new?scopes=gist&description=Horario%20Escolar%20-%20Backup%20Privado';
 
@@ -12,7 +13,20 @@ export interface GitHubSyncConfig {
   autoSync: boolean;
   username?: string;
   lastSyncedAt?: string;
+  /** `updated_at` do Gist (relógio do GitHub) na última vez que este navegador salvou/carregou. */
+  lastRemoteUpdatedAt?: string;
+  /** Existem alterações locais ainda não enviadas para a nuvem. */
+  localDirty?: boolean;
   gistUrl?: string;
+}
+
+export class GitHubConflictError extends Error {
+  remoteSavedAt?: string;
+  constructor(message: string, remoteSavedAt?: string) {
+    super(message);
+    this.name = 'GitHubConflictError';
+    this.remoteSavedAt = remoteSavedAt;
+  }
 }
 
 export interface GitHubCloudPayload {
@@ -49,6 +63,9 @@ export function loadGitHubSyncConfig(): GitHubSyncConfig {
       autoSync: parsed.autoSync !== false,
       username: typeof parsed.username === 'string' ? parsed.username : undefined,
       lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : undefined,
+      lastRemoteUpdatedAt:
+        typeof parsed.lastRemoteUpdatedAt === 'string' ? parsed.lastRemoteUpdatedAt : undefined,
+      localDirty: parsed.localDirty === true,
       gistUrl: typeof parsed.gistUrl === 'string' ? parsed.gistUrl : undefined,
     };
   } catch {
@@ -141,10 +158,41 @@ export async function findExistingSyncGist(token: string): Promise<GitHubGistRes
   return match ?? null;
 }
 
+async function readRemoteGistMeta(
+  token: string,
+  gistId: string,
+): Promise<{ exists: boolean; updatedAt?: string; savedAt?: string }> {
+  const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+    method: 'GET',
+    headers: buildHeaders(token),
+  });
+  if (res.status === 404) return { exists: false };
+  if (!res.ok) throw new Error(await parseGitHubError(res));
+  const gist = (await res.json()) as GitHubGistResponse;
+  let savedAt: string | undefined;
+  const file = gist.files?.[GIST_FILENAME];
+  if (file?.content) {
+    try {
+      const parsed = JSON.parse(file.content) as Partial<GitHubCloudPayload>;
+      if (typeof parsed.savedAt === 'string') savedAt = parsed.savedAt;
+    } catch {
+      // conteúdo inválido não bloqueia o salvamento
+    }
+  }
+  return { exists: Boolean(file), updatedAt: gist.updated_at, savedAt };
+}
+
 export async function saveDataToGitHubGist(
   config: GitHubSyncConfig,
   data: TimetableData,
-): Promise<{ gistId: string; gistUrl: string; savedAt: string; created: boolean }> {
+  options: { force?: boolean } = {},
+): Promise<{
+  gistId: string;
+  gistUrl: string;
+  savedAt: string;
+  created: boolean;
+  remoteUpdatedAt?: string;
+}> {
   const token = config.token.trim();
   if (!token) {
     throw new Error('Configure seu token do GitHub antes de salvar na nuvem.');
@@ -152,7 +200,7 @@ export async function saveDataToGitHubGist(
 
   const savedAt = new Date().toISOString();
   const payload: GitHubCloudPayload = {
-    version: 1,
+    version: CLOUD_PAYLOAD_VERSION,
     savedAt,
     schoolName: data.school.name || 'Minha Escola',
     data,
@@ -164,6 +212,21 @@ export async function saveDataToGitHubGist(
     const existing = await findExistingSyncGist(token);
     if (existing?.id) {
       targetGistId = existing.id;
+    }
+  }
+
+  if (targetGistId && !options.force) {
+    // Proteção: nunca sobrescreve uma versão da nuvem que este navegador ainda não viu.
+    const meta = await readRemoteGistMeta(token, targetGistId);
+    if (meta.exists) {
+      const remoteMs = Date.parse(meta.updatedAt ?? meta.savedAt ?? '');
+      const knownMs = config.lastRemoteUpdatedAt ? Date.parse(config.lastRemoteUpdatedAt) : 0;
+      if (!knownMs || (!Number.isNaN(remoteMs) && remoteMs > knownMs + 1000)) {
+        throw new GitHubConflictError(
+          'A nuvem tem uma versão que este computador ainda não carregou.',
+          meta.savedAt ?? meta.updatedAt,
+        );
+      }
     }
   }
 
@@ -188,6 +251,7 @@ export async function saveDataToGitHubGist(
         gistUrl: updated.html_url,
         savedAt,
         created: false,
+        remoteUpdatedAt: updated.updated_at,
       };
     }
 
@@ -221,6 +285,7 @@ export async function saveDataToGitHubGist(
     gistUrl: created.html_url,
     savedAt,
     created: true,
+    remoteUpdatedAt: created.updated_at,
   };
 }
 
@@ -231,6 +296,8 @@ export async function loadDataFromGitHubGist(
   gistId: string;
   gistUrl: string;
   savedAt: string;
+  version: number;
+  remoteUpdatedAt?: string;
 }> {
   const token = config.token.trim();
   if (!token) {
@@ -305,11 +372,21 @@ export async function loadDataFromGitHubGist(
       ? (parsedUnknown as GitHubCloudPayload).savedAt
       : gist.updated_at || new Date().toISOString();
 
+  const version =
+    parsedUnknown &&
+    typeof parsedUnknown === 'object' &&
+    'version' in parsedUnknown &&
+    typeof (parsedUnknown as GitHubCloudPayload).version === 'number'
+      ? (parsedUnknown as GitHubCloudPayload).version
+      : 0;
+
   return {
     data: candidate,
     gistId: gist.id,
     gistUrl: gist.html_url,
     savedAt,
+    version,
+    remoteUpdatedAt: gist.updated_at,
   };
 }
 

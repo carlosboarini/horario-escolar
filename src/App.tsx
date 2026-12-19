@@ -47,6 +47,8 @@ import type {
 import type { SolverWorkerRequest, SolverWorkerResponse } from './engine/solver.worker';
 import { exportBackupJSON, exportClassesCSV, exportTeachersCSV } from './utils/exportUtils';
 import {
+  CLOUD_PAYLOAD_VERSION,
+  GitHubConflictError,
   clearGitHubSyncConfig,
   formatSyncTimestamp,
   loadDataFromGitHubGist,
@@ -56,6 +58,8 @@ import {
   verifyGitHubToken,
   type GitHubSyncConfig,
 } from './utils/githubSync';
+
+type CloudLoadResult = Awaited<ReturnType<typeof loadDataFromGitHubGist>>;
 
 const STORAGE_KEY = 'horario_escolar_react_v3';
 const BACKUP_STORAGE_KEY = 'horario_escolar_react_v3_backup';
@@ -307,6 +311,28 @@ function loadInitialData(): TimetableData {
   return createSampleSchoolData();
 }
 
+/** Dados salvos na nuvem por versões antigas recebem as regras atuais (9º Ano/EM e Geografia à tarde). */
+function migrateCloudData(raw: TimetableData, version: number): TimetableData {
+  const normalized = normalizeData(raw);
+  if (version >= CLOUD_PAYLOAD_VERSION) return normalized;
+  try {
+    const migrated = normalizeData(
+      apply9AnoSharesEmBreakRule(applyEm3TuesdayAfternoonRule(normalized)),
+    );
+    if (validateInputs(migrated).errors.length > 0) return migrated;
+    const gen = generateTimetable(migrated, {
+      keepLocked: true,
+      untilZeroUnplaced: true,
+      untilZeroGaps: true,
+      maxTimeMs: 4000,
+      seed: 2026,
+    });
+    return { ...migrated, schedule: gen.schedule, unplaced: gen.unplaced };
+  } catch {
+    return normalized;
+  }
+}
+
 export default function App() {
   const [data, setData] = useState<TimetableData>(loadInitialData);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -341,7 +367,7 @@ export default function App() {
   const [githubConfig, setGithubConfig] = useState<GitHubSyncConfig>(loadGitHubSyncConfig);
   const [githubSyncState, setGithubSyncState] = useState<GitHubSyncState>(() => ({
     status: loadGitHubSyncConfig().lastSyncedAt ? 'synced' : 'idle',
-    dirty: false,
+    dirty: loadGitHubSyncConfig().localDirty === true,
   }));
   const [githubModalOpen, setGithubModalOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'success' | 'warning' | 'danger' } | null>(null);
@@ -352,6 +378,10 @@ export default function App() {
   const githubConfigRef = useRef<GitHubSyncConfig>(githubConfig);
   const didMountRef = useRef<boolean>(false);
   const skipNextCloudSyncRef = useRef<boolean>(false);
+  const conflictNotifiedRef = useRef<boolean>(false);
+  const savingRef = useRef<boolean>(false);
+  const pullingRef = useRef<boolean>(false);
+  const lastPullRef = useRef<number>(0);
 
   const isGenerating = solverProgress !== null;
 
@@ -368,39 +398,159 @@ export default function App() {
     githubConfigRef.current = githubConfig;
   }, [githubConfig]);
 
+  const patchGithubConfig = useCallback((patch: Partial<GitHubSyncConfig>) => {
+    const next = { ...githubConfigRef.current, ...patch };
+    saveGitHubSyncConfig(next);
+    githubConfigRef.current = next;
+    setGithubConfig(next);
+  }, []);
+
+  const applyCloudData = useCallback(
+    (loaded: CloudLoadResult, base: GitHubSyncConfig) => {
+      const nextData = migrateCloudData(loaded.data, loaded.version);
+      skipNextCloudSyncRef.current = true;
+      setData(nextData);
+      setSelectedClassId(nextData.classes[0]?.id ?? '');
+      setSelectedTeacherId(nextData.teachers[0]?.id ?? '');
+      setUndoStack([]);
+      const needsPush = loaded.version < CLOUD_PAYLOAD_VERSION;
+      const nextCfg: GitHubSyncConfig = {
+        ...base,
+        gistId: loaded.gistId,
+        gistUrl: loaded.gistUrl,
+        lastSyncedAt: loaded.savedAt,
+        lastRemoteUpdatedAt: loaded.remoteUpdatedAt,
+        localDirty: needsPush,
+      };
+      saveGitHubSyncConfig(nextCfg);
+      githubConfigRef.current = nextCfg;
+      setGithubConfig(nextCfg);
+      setGithubSyncState({ status: 'synced', dirty: needsPush });
+    },
+    [],
+  );
+
+  const loadFromCloud = useCallback(
+    async (token: string, gistId: string, autoSync: boolean, askConfirm: boolean): Promise<boolean> => {
+      setGithubSyncState({ status: 'syncing', dirty: false });
+      try {
+        const { username } = await verifyGitHubToken(token);
+        const base: GitHubSyncConfig = {
+          ...githubConfigRef.current,
+          token: token.trim(),
+          gistId: gistId.trim(),
+          autoSync,
+          username,
+        };
+        const loaded = await loadDataFromGitHubGist(base);
+        const savedLabel = formatSyncTimestamp(loaded.savedAt);
+        if (askConfirm) {
+          const confirmMsg = `Encontrado backup na nuvem de "${loaded.data.school.name || 'Minha Escola'}"${
+            savedLabel ? ` (salvo em ${savedLabel})` : ''
+          } com ${loaded.data.teachers.length} professores e ${loaded.data.classes.length} turmas.\n\nDeseja substituir os dados atuais deste navegador por esta versão da nuvem?`;
+          if (!window.confirm(confirmMsg)) {
+            setGithubSyncState({
+              status: githubConfigRef.current.lastSyncedAt ? 'synced' : 'idle',
+              dirty: githubConfigRef.current.localDirty === true,
+            });
+            return false;
+          }
+        }
+        applyCloudData(loaded, base);
+        conflictNotifiedRef.current = false;
+        showToast('Dados carregados da nuvem (GitHub Gist privado) com sucesso!', 'success');
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao carregar dados do GitHub.';
+        setGithubSyncState({ status: 'error', dirty: githubConfigRef.current.localDirty === true, errorMessage: msg });
+        showToast(msg, 'danger');
+        return false;
+      }
+    },
+    [applyCloudData, showToast],
+  );
+
+  const performGitHubSaveRef = useRef<
+    (cfg: GitHubSyncConfig, payload: TimetableData, silent?: boolean, force?: boolean) => Promise<boolean>
+  >(async () => false);
+
   const performGitHubSave = useCallback(
-    async (cfg: GitHubSyncConfig, payload: TimetableData, silent = false): Promise<boolean> => {
+    async (
+      cfg: GitHubSyncConfig,
+      payload: TimetableData,
+      silent = false,
+      force = false,
+    ): Promise<boolean> => {
+      savingRef.current = true;
       setGithubSyncState({ status: 'syncing', dirty: true });
       try {
-        const result = await saveDataToGitHubGist(cfg, payload);
+        const result = await saveDataToGitHubGist(cfg, payload, { force });
         const nextCfg: GitHubSyncConfig = {
           ...cfg,
           gistId: result.gistId,
           gistUrl: result.gistUrl,
           lastSyncedAt: result.savedAt,
+          lastRemoteUpdatedAt: result.remoteUpdatedAt ?? cfg.lastRemoteUpdatedAt,
+          localDirty: false,
         };
         saveGitHubSyncConfig(nextCfg);
         githubConfigRef.current = nextCfg;
         setGithubConfig(nextCfg);
         setGithubSyncState({ status: 'synced', dirty: false });
+        conflictNotifiedRef.current = false;
         if (!silent) {
           showToast(
             result.created
-              ? 'Gist privado criado e dados salvos no GitHub com sucesso!'
-              : 'Dados salvos no GitHub Gist privado.',
+              ? 'Backup criado na nuvem e dados salvos no GitHub com sucesso!'
+              : 'Dados salvos na nuvem (GitHub Gist privado).',
             'success',
           );
         }
         return true;
       } catch (err) {
+        if (err instanceof GitHubConflictError) {
+          const when = formatSyncTimestamp(err.remoteSavedAt);
+          const conflictMsg =
+            'A nuvem tem uma versão mais recente que este computador ainda não carregou. Clique em "Salvar no GitHub" para escolher qual manter.';
+          if (silent) {
+            setGithubSyncState({ status: 'error', dirty: true, errorMessage: conflictMsg });
+            if (!conflictNotifiedRef.current) {
+              conflictNotifiedRef.current = true;
+              showToast(conflictMsg, 'warning');
+            }
+            return false;
+          }
+          const loadIt = window.confirm(
+            `A nuvem já tem uma versão${when ? ` (salva em ${when})` : ''} que este computador ainda não carregou.\n\nOK = CARREGAR a versão da nuvem neste computador (recomendado: mantém os dados que já estão lá).\nCancelar = ver outras opções.`,
+          );
+          if (loadIt) {
+            savingRef.current = false;
+            return loadFromCloud(cfg.token, cfg.gistId, cfg.autoSync, false);
+          }
+          const overwrite = window.confirm(
+            'Substituir a nuvem pelos dados DESTE computador?\n\nA versão anterior continua guardada no histórico (revisões) do Gist no GitHub, mas deixa de ser a versão atual.',
+          );
+          if (overwrite) {
+            savingRef.current = false;
+            return performGitHubSaveRef.current(cfg, payload, silent, true);
+          }
+          setGithubSyncState({ status: 'error', dirty: true, errorMessage: conflictMsg });
+          return false;
+        }
         const msg = err instanceof Error ? err.message : 'Erro ao salvar no GitHub.';
         setGithubSyncState({ status: 'error', dirty: true, errorMessage: msg });
         showToast(msg, 'danger');
         return false;
+      } finally {
+        savingRef.current = false;
       }
     },
-    [showToast],
+    [loadFromCloud, showToast],
   );
+
+  useEffect(() => {
+    performGitHubSaveRef.current = performGitHubSave;
+  }, [performGitHubSave]);
 
   const handleConnectAndSaveGitHub = useCallback(
     async (token: string, gistId: string, autoSync: boolean): Promise<boolean> => {
@@ -412,7 +562,9 @@ export default function App() {
           gistId: gistId.trim(),
           autoSync,
           username,
+          localDirty: true,
         };
+        // Se já existir backup na nuvem, o app pergunta e carrega — nunca sobrescreve sem avisar.
         return await performGitHubSave(nextCfg, latestDataRef.current, false);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Não foi possível validar o token do GitHub.';
@@ -425,55 +577,9 @@ export default function App() {
   );
 
   const handleConnectAndLoadGitHub = useCallback(
-    async (token: string, gistId: string, autoSync: boolean): Promise<boolean> => {
-      setGithubSyncState({ status: 'syncing', dirty: false });
-      try {
-        const { username } = await verifyGitHubToken(token);
-        const loaded = await loadDataFromGitHubGist({
-          token: token.trim(),
-          gistId: gistId.trim(),
-          autoSync,
-          username,
-        });
-        const savedLabel = formatSyncTimestamp(loaded.savedAt);
-        const confirmMsg = `Encontrado backup privado de "${loaded.data.school.name || 'Minha Escola'}"${
-          savedLabel ? ` (salvo em ${savedLabel})` : ''
-        } com ${loaded.data.teachers.length} professores e ${loaded.data.classes.length} turmas.\n\nDeseja substituir os dados atuais deste navegador por este backup do GitHub?`;
-        if (!window.confirm(confirmMsg)) {
-          setGithubSyncState({
-            status: githubConfigRef.current.lastSyncedAt ? 'synced' : 'idle',
-            dirty: false,
-          });
-          return false;
-        }
-        const normalized = normalizeData(loaded.data);
-        skipNextCloudSyncRef.current = true;
-        setData(normalized);
-        setSelectedClassId(normalized.classes[0]?.id ?? '');
-        setSelectedTeacherId(normalized.teachers[0]?.id ?? '');
-        setUndoStack([]);
-        const nextCfg: GitHubSyncConfig = {
-          token: token.trim(),
-          gistId: loaded.gistId,
-          gistUrl: loaded.gistUrl,
-          autoSync,
-          username,
-          lastSyncedAt: loaded.savedAt,
-        };
-        saveGitHubSyncConfig(nextCfg);
-        githubConfigRef.current = nextCfg;
-        setGithubConfig(nextCfg);
-        setGithubSyncState({ status: 'synced', dirty: false });
-        showToast('Dados carregados do GitHub Gist privado com sucesso!', 'success');
-        return true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Erro ao carregar dados do GitHub.';
-        setGithubSyncState({ status: 'error', dirty: false, errorMessage: msg });
-        showToast(msg, 'danger');
-        return false;
-      }
-    },
-    [showToast],
+    (token: string, gistId: string, autoSync: boolean): Promise<boolean> =>
+      loadFromCloud(token, gistId, autoSync, true),
+    [loadFromCloud],
   );
 
   const handleSaveGitHubNow = useCallback(async (): Promise<boolean> => {
@@ -491,8 +597,64 @@ export default function App() {
       setGithubModalOpen(true);
       return false;
     }
-    return handleConnectAndLoadGitHub(cfg.token, cfg.gistId, cfg.autoSync);
-  }, [handleConnectAndLoadGitHub]);
+    return loadFromCloud(cfg.token, cfg.gistId, cfg.autoSync, true);
+  }, [loadFromCloud]);
+
+  const pullFromCloud = useCallback(async () => {
+    const cfg0 = githubConfigRef.current;
+    if (!cfg0.token.trim() || pullingRef.current || savingRef.current) return;
+    pullingRef.current = true;
+    lastPullRef.current = Date.now();
+    try {
+      const loaded = await loadDataFromGitHubGist(cfg0);
+      let cfg = githubConfigRef.current;
+      const remoteMs = Date.parse(loaded.remoteUpdatedAt ?? loaded.savedAt);
+      const knownMs = cfg.lastRemoteUpdatedAt ? Date.parse(cfg.lastRemoteUpdatedAt) : 0;
+      let remoteIsNewer: boolean;
+      if (knownMs) {
+        remoteIsNewer = remoteMs > knownMs + 1000;
+      } else if (cfg.lastSyncedAt) {
+        // Conexão feita antes desta versão: compara pelo horário gravado no backup
+        remoteIsNewer = Date.parse(loaded.savedAt) > Date.parse(cfg.lastSyncedAt) + 1000;
+        if (!remoteIsNewer && loaded.remoteUpdatedAt) {
+          patchGithubConfig({ lastRemoteUpdatedAt: loaded.remoteUpdatedAt });
+          cfg = githubConfigRef.current;
+        }
+      } else {
+        remoteIsNewer = true;
+      }
+
+      if (!remoteIsNewer) {
+        if (cfg.localDirty && cfg.autoSync) {
+          await performGitHubSave(cfg, latestDataRef.current, true);
+        }
+        return;
+      }
+
+      if (cfg.localDirty) {
+        const when = formatSyncTimestamp(loaded.savedAt);
+        const useCloud = window.confirm(
+          `A nuvem tem uma versão mais recente${when ? ` (salva em ${when})` : ''}, mas este computador também tem alterações ainda não enviadas.\n\nOK = usar a versão da NUVEM (descarta as alterações locais não enviadas).\nCancelar = manter os dados deste computador por enquanto.`,
+        );
+        if (!useCloud) {
+          setGithubSyncState({
+            status: 'error',
+            dirty: true,
+            errorMessage:
+              'A nuvem tem uma versão mais recente. Clique em "Salvar no GitHub" para escolher qual manter.',
+          });
+          return;
+        }
+      }
+      applyCloudData(loaded, cfg);
+      const when = formatSyncTimestamp(loaded.savedAt);
+      showToast(`Dados atualizados com a versão da nuvem${when ? ` (${when})` : ''}.`, 'success');
+    } catch {
+      // Sem internet ou token expirado: continua com a cópia local sem incomodar
+    } finally {
+      pullingRef.current = false;
+    }
+  }, [applyCloudData, patchGithubConfig, performGitHubSave, showToast]);
 
   const handleToggleGitHubAutoSync = useCallback(
     (enabled: boolean) => {
@@ -560,6 +722,7 @@ export default function App() {
     if (!cfg.token.trim()) return;
 
     const dirtyTimer = window.setTimeout(() => {
+      patchGithubConfig({ localDirty: true });
       setGithubSyncState((prev) => ({ ...prev, dirty: true }));
     }, 0);
 
@@ -575,7 +738,24 @@ export default function App() {
       window.clearTimeout(dirtyTimer);
       window.clearTimeout(syncTimer);
     };
-  }, [data, performGitHubSave]);
+  }, [data, patchGithubConfig, performGitHubSave]);
+
+  useEffect(() => {
+    // Ao abrir o site (e ao voltar para a aba), busca a versão mais recente da nuvem
+    const initial = window.setTimeout(() => void pullFromCloud(), 300);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastPullRef.current > 30000) {
+        void pullFromCloud();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      window.clearTimeout(initial);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, [pullFromCloud]);
 
   useEffect(() => {
     const flushNow = () => {
