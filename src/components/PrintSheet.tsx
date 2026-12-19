@@ -2,10 +2,11 @@ import { Fragment } from 'react';
 import {
   getClassAfternoonPeriodsArray,
   getClassDailyPeriodsArray,
+  getClassTimingSegment,
   getPeriodLabel,
   getSegmentSchedule,
   getTeacherPeriodTimeLines,
-  getTeacherSegments,
+  getTeacherTimingSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -37,11 +38,11 @@ export function PrintSheet({
     const aftPeriods = getClassAfternoonPeriodsArray(cls, data.school.days.length, afternoonMax);
     const maxMorning = Math.max(...dayPeriods, 0);
     const maxAft = Math.max(...aftPeriods, 0);
-    const segCfg = getSegmentSchedule(data.school, cls.segment);
+    const segCfg = getSegmentSchedule(data.school, getClassTimingSegment(cls));
     const grid = data.schedule[cls.id] ?? [];
 
     const renderRow = (p: number) => {
-      const pInfo = getPeriodLabel(data.school, p, cls.segment);
+      const pInfo = getPeriodLabel(data.school, p, getClassTimingSegment(cls));
       return (
         <tr>
           <td>
@@ -133,7 +134,7 @@ export function PrintSheet({
   };
 
   const renderTeacherPage = (teacher: TimetableData['teachers'][number]) => {
-    const teacherSegments = getTeacherSegments(data.classes, teacher.id);
+    const teacherSegments = getTeacherTimingSegments(data.classes, teacher.id);
     const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
     const showEM = teacherSegments.length === 0 || teacherSegments.includes('Ensino Médio');
     const fundBreak = getSegmentSchedule(data.school, 'Fundamental II');

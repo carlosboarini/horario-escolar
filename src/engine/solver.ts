@@ -87,6 +87,27 @@ export function getTeacherAvailability(
   return row[periodIdx] || 'available';
 }
 
+export function getClassTimingSegment(cls: Pick<SchoolClass, 'segment' | 'timingSegment'>): SegmentType {
+  return cls.timingSegment ?? cls.segment;
+}
+
+export function getTeacherTimingSegments(classes: SchoolClass[], teacherId: string): SegmentType[] {
+  let hasFund = false;
+  let hasEM = false;
+  for (const cls of classes) {
+    for (const item of cls.curriculum) {
+      if (item.teacherId === teacherId && (Number(item.weeklyLessons) || 0) > 0) {
+        if (getClassTimingSegment(cls) === 'Fundamental II') hasFund = true;
+        else hasEM = true;
+      }
+    }
+  }
+  const segs: SegmentType[] = [];
+  if (hasFund) segs.push('Fundamental II');
+  if (hasEM) segs.push('Ensino Médio');
+  return segs;
+}
+
 export function getTeacherSegments(classes: SchoolClass[], teacherId: string): SegmentType[] {
   let hasFund = false;
   let hasEM = false;
@@ -419,7 +440,7 @@ export function evaluateSchedule(
   for (const cls of data.classes) {
     const grid = schedule[cls.id] ?? [];
     const currById = new Map(cls.curriculum.map((i) => [i.id, i]));
-    const breakAfter = getSegmentSchedule(data.school, cls.segment).breakAfterPeriod;
+    const breakAfter = getSegmentSchedule(data.school, getClassTimingSegment(cls)).breakAfterPeriod;
 
     for (const item of cls.curriculum) {
       if (item.doubleMode === 'prefer' && item.weeklyLessons >= 2) {
@@ -453,7 +474,7 @@ export function evaluateSchedule(
         }
 
         if (!isClassSlotActive(cls, d, p, morningMax, afternoonMax)) {
-          const pLbl = getPeriodLabel(data.school, p, cls.segment).label;
+          const pLbl = getPeriodLabel(data.school, p, getClassTimingSegment(cls)).label;
           hardConflicts.push({
             type: 'period_overflow',
             classId: cls.id,
@@ -468,7 +489,7 @@ export function evaluateSchedule(
           teacherOcc.get(teacher.id)?.[d][p].push(cls.id);
           const av = getTeacherAvailability(teacher, d, p, cls.segment);
           if (av === 'unavailable') {
-            const pLbl = getPeriodLabel(data.school, p, cls.segment).label;
+            const pLbl = getPeriodLabel(data.school, p, getClassTimingSegment(cls)).label;
             hardConflicts.push({
               type: 'teacher_unavailable',
               classId: cls.id,
@@ -707,7 +728,7 @@ export function createTimetableSolverSession(
   const teacherIdxById = new Map(teachers.map((t, i) => [t.id, i]));
 
   const classBreakAfter: number[] = classes.map(
-    (c) => getSegmentSchedule(data.school, c.segment).breakAfterPeriod,
+    (c) => getSegmentSchedule(data.school, getClassTimingSegment(c)).breakAfterPeriod,
   );
 
   // Fast slot-activity mask per class: classSlotActive[cIdx][d * totalPeriods + p] = 1 | 0
@@ -2743,11 +2764,11 @@ export function checkManualSwap(
     hardReasons.push('Uma das aulas está travada (destrave o cadeado primeiro).');
   }
   if (!isClassSlotActive(cls, toDay, toPeriod, morningMax, afternoonMax)) {
-    const pLbl = getPeriodLabel(data.school, toPeriod, cls.segment).label;
+    const pLbl = getPeriodLabel(data.school, toPeriod, getClassTimingSegment(cls)).label;
     hardReasons.push(`${cls.name} não possui aula em ${data.school.days[toDay]} (${pLbl}).`);
   }
   if (cellB && !isClassSlotActive(cls, fromDay, fromPeriod, morningMax, afternoonMax)) {
-    const pLbl = getPeriodLabel(data.school, fromPeriod, cls.segment).label;
+    const pLbl = getPeriodLabel(data.school, fromPeriod, getClassTimingSegment(cls)).label;
     hardReasons.push(`${cls.name} não possui aula em ${data.school.days[fromDay]} (${pLbl}).`);
   }
 
@@ -2756,7 +2777,7 @@ export function checkManualSwap(
   function checkCellAt(cell: ScheduleCell | null, targetDay: number, targetPeriod: number, originDay: number) {
     if (!cell) return;
     const teacher = teacherMap.get(cell.teacherId);
-    const pLbl = getPeriodLabel(data.school, targetPeriod, cls!.segment).label;
+    const pLbl = getPeriodLabel(data.school, targetPeriod, getClassTimingSegment(cls!)).label;
     if (teacher) {
       const av = getTeacherAvailability(teacher, targetDay, targetPeriod, cls!.segment);
       if (av === 'unavailable') {

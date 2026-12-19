@@ -360,6 +360,27 @@ export function ClassesView({
                         <option value="Ensino Médio">Ensino Médio</option>
                       </select>
                     </label>
+
+                    <label className="field-label">
+                      Intervalo e horários seguem
+                      <select
+                        className="select"
+                        value={selected.timingSegment ?? ''}
+                        onChange={(e) => {
+                          const val = e.target.value as SegmentType | '';
+                          onUpdateClass(selected.id, (c) => {
+                            const next = { ...c };
+                            if (val) next.timingSegment = val;
+                            else delete next.timingSegment;
+                            return next;
+                          });
+                        }}
+                      >
+                        <option value="">Próprio segmento ({selected.segment})</option>
+                        <option value="Fundamental II">Fundamental II</option>
+                        <option value="Ensino Médio">Ensino Médio</option>
+                      </select>
+                    </label>
                   </div>
 
                   {/* Per-day Morning + Afternoon periods configuration */}

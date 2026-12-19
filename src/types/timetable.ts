@@ -74,6 +74,8 @@ export interface SchoolClass {
   id: string;
   name: string;
   segment: SegmentType;
+  /** Opcional: usa os horários e o intervalo deste segmento (ex.: 9º Ano seguindo o Ensino Médio). A disponibilidade dos professores continua seguindo `segment`. */
+  timingSegment?: SegmentType;
   periodsPerDay: number;
   dailyPeriods: number[]; // Morning periods per day
   afternoonPeriods: number[]; // Afternoon periods per day (e.g. [0,0,0,2,0] for 3ª Série EM)

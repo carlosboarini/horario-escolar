@@ -218,7 +218,7 @@ export function createSampleSchoolData(): TimetableData {
     ],
   });
 
-  // 3ª Série EM: 7 aulas/dia de manhã (35) + 2 aulas à tarde na Terça (Filosofia e Sociologia) = 37 aulas/semana
+  // 3ª Série EM: 7 aulas/dia de manhã (35) + 2 aulas à tarde na Terça (Geografia) = 37 aulas/semana
   const makeEM3 = (id: string, name: string): SchoolClass => ({
     id,
     name,
@@ -254,15 +254,17 @@ export function createSampleSchoolData(): TimetableData {
     makeEM3('c_3em', '3ª Série EM'),
   ];
 
-  const base: TimetableData = apply9AnoRedacaoRule(
-    applyEm3TuesdayAfternoonRule({
-      school,
-      subjects,
-      teachers,
-      classes,
-      schedule: createEmptySchedule(classes, school.days.length, totalP),
-      unplaced: [],
-    }),
+  const base: TimetableData = apply9AnoSharesEmBreakRule(
+    apply9AnoRedacaoRule(
+      applyEm3TuesdayAfternoonRule({
+        school,
+        subjects,
+        teachers,
+        classes,
+        schedule: createEmptySchedule(classes, school.days.length, totalP),
+        unplaced: [],
+      }),
+    ),
   );
 
   const generated = generateTimetable(base, {
@@ -277,6 +279,12 @@ export function createSampleSchoolData(): TimetableData {
   return base;
 }
 
+/**
+ * 3ª Série EM: as duas aulas da tarde (terça-feira) são de Geografia.
+ * Não altera turmas, professores nem disponibilidades: usa as aulas de Geografia
+ * que já existem na matriz da turma (2 à tarde + as restantes pela manhã) e só
+ * trava o horário se o professor de Geografia não estiver indisponível.
+ */
 export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData {
   const numDays = data.school.days.length;
   const morningMax = data.school.maxPeriods;
@@ -287,16 +295,14 @@ export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData
   const tueIdxFound = data.school.days.findIndex((d) => /ter[cç]/i.test(d));
   const tueIdx = tueIdxFound >= 0 ? tueIdxFound : 1;
 
-  const filSubjIds = new Set(
+  const geoSubjIds = new Set(
     data.subjects
-      .filter((s) => s.id === 'fil' || /filosofia/i.test(s.name))
+      .filter((s) => s.id === 'geo' || /geografia/i.test(s.name))
       .map((s) => s.id),
   );
-  const socSubjIds = new Set(
-    data.subjects
-      .filter((s) => s.id === 'soc' || /sociologia/i.test(s.name))
-      .map((s) => s.id),
-  );
+  if (geoSubjIds.size === 0) return data;
+
+  const teacherMap = new Map(data.teachers.map((t) => [t.id, t]));
 
   const schedule: TimetableData['schedule'] = {};
   for (const cls of data.classes) {
@@ -313,47 +319,42 @@ export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData
     const isEm3 = cls.id === 'c_3em' || /3[ªa]\s*s[eé]rie/i.test(cls.name);
     if (!isEm3) return cls;
 
+    const geoItem = cls.curriculum.find((it) => geoSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
+    if (!geoItem || !geoItem.teacherId) return cls;
+
     const nextAft = Array.from({ length: numDays }, (_, d) => (d === tueIdx ? 2 : 0));
     const grid = schedule[cls.id];
 
-    // Clear any afternoon slots on non-Tuesday days
+    // Libera qualquer aula da tarde (inclui Filosofia/Sociologia fixadas pela regra anterior)
     for (let d = 0; d < numDays; d++) {
-      if (d === tueIdx) continue;
       for (let p = morningMax; p < totalPeriods; p++) {
         grid[d][p] = null;
       }
     }
 
-    const filItem = cls.curriculum.find((it) => filSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
-    const socItem = cls.curriculum.find((it) => socSubjIds.has(it.subjectId) && it.weeklyLessons > 0);
-
-    // Clear previous placements of Filosofia and Sociologia in this class so they don't duplicate
+    // Remove Geografia solta (será regerada); mantém Geografia travada na manhã
+    let keptGeo = 0;
     for (let d = 0; d < numDays; d++) {
-      for (let p = 0; p < totalPeriods; p++) {
+      for (let p = 0; p < morningMax; p++) {
         const cell = grid[d][p];
         if (!cell) continue;
-        if (
-          (filItem && (cell.curriculumId === filItem.id || cell.subjectId === filItem.subjectId)) ||
-          (socItem && (cell.curriculumId === socItem.id || cell.subjectId === socItem.subjectId))
-        ) {
-          grid[d][p] = null;
+        if (cell.curriculumId === geoItem.id || cell.subjectId === geoItem.subjectId) {
+          if (cell.locked) keptGeo++;
+          else grid[d][p] = null;
         }
       }
     }
 
-    if (filItem && filItem.teacherId) {
-      grid[tueIdx][morningMax] = {
-        subjectId: filItem.subjectId,
-        teacherId: filItem.teacherId,
-        curriculumId: filItem.id,
-        locked: true,
-      };
-    }
-    if (socItem && socItem.teacherId) {
-      grid[tueIdx][morningMax + 1] = {
-        subjectId: socItem.subjectId,
-        teacherId: socItem.teacherId,
-        curriculumId: socItem.id,
+    const teacher = teacherMap.get(geoItem.teacherId);
+    const toLock = Math.max(0, Math.min(2, geoItem.weeklyLessons - keptGeo));
+    for (let i = 0; i < toLock; i++) {
+      const p = morningMax + i;
+      const av = teacher?.segmentAvailability?.[cls.segment]?.[tueIdx]?.[p] ?? teacher?.availability?.[tueIdx]?.[p];
+      if (av === 'unavailable') continue; // respeita a disponibilidade já registrada
+      grid[tueIdx][p] = {
+        subjectId: geoItem.subjectId,
+        teacherId: geoItem.teacherId,
+        curriculumId: geoItem.id,
         locked: true,
       };
     }
@@ -369,6 +370,21 @@ export function applyEm3TuesdayAfternoonRule(data: TimetableData): TimetableData
     classes,
     schedule,
   };
+}
+
+/**
+ * 9º Ano: o intervalo e os horários das aulas seguem o Ensino Médio.
+ * Só define `timingSegment`; turmas, matriz, professores e disponibilidades ficam intactos.
+ */
+export function apply9AnoSharesEmBreakRule(data: TimetableData): TimetableData {
+  let changed = false;
+  const classes = data.classes.map((cls) => {
+    const is9Ano = cls.id === 'c_9a' || /(?:^|\s)9[ºo°]/i.test(cls.name);
+    if (!is9Ano || cls.timingSegment === 'Ensino Médio') return cls;
+    changed = true;
+    return { ...cls, timingSegment: 'Ensino Médio' as const };
+  });
+  return changed ? { ...data, classes } : data;
 }
 
 export function apply9AnoRedacaoRule(data: TimetableData): TimetableData {

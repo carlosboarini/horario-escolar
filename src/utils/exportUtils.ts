@@ -1,10 +1,11 @@
 import {
   getClassAfternoonPeriodsArray,
   getClassDailyPeriodsArray,
+  getClassTimingSegment,
   getPeriodLabel,
   getSegmentSchedule,
   getTeacherPeriodTimeLines,
-  getTeacherSegments,
+  getTeacherTimingSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -38,14 +39,14 @@ export function exportClassesCSV(data: TimetableData): void {
     const aftPeriods = getClassAfternoonPeriodsArray(cls, data.school.days.length, afternoonMax);
     const maxMorning = Math.max(...dayPeriods, 0);
     const maxAft = Math.max(...aftPeriods, 0);
-    const segCfg = getSegmentSchedule(data.school, cls.segment);
+    const segCfg = getSegmentSchedule(data.school, getClassTimingSegment(cls));
     const grid = data.schedule[cls.id] ?? [];
 
     lines.push(csvCell(`TURMA: ${cls.name} (${cls.segment})`));
     lines.push(['Horário', ...data.school.days].map(csvCell).join(';'));
 
     const pushRow = (p: number) => {
-      const pInfo = getPeriodLabel(data.school, p, cls.segment);
+      const pInfo = getPeriodLabel(data.school, p, getClassTimingSegment(cls));
       const row = [`${pInfo.label}${pInfo.start ? ` (${pInfo.start}-${pInfo.end})` : ''}`];
       for (let d = 0; d < data.school.days.length; d++) {
         if (!isClassSlotActive(cls, d, p, morningMax, afternoonMax)) {
@@ -85,7 +86,7 @@ export function exportTeachersCSV(data: TimetableData): void {
   const lines: string[] = [];
 
   for (const teacher of data.teachers) {
-    const teacherSegments = getTeacherSegments(data.classes, teacher.id);
+    const teacherSegments = getTeacherTimingSegments(data.classes, teacher.id);
     lines.push(csvCell(`PROFESSOR(A): ${teacher.name}`));
     lines.push(['Horário', ...data.school.days].map(csvCell).join(';'));
     for (let p = 0; p < totalPeriods; p++) {

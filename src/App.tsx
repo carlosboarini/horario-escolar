@@ -11,6 +11,7 @@ import { Topbar } from './components/Topbar';
 import {
   SUBJECT_COLORS,
   apply9AnoRedacaoRule,
+  apply9AnoSharesEmBreakRule,
   applyEm3TuesdayAfternoonRule,
   createBlankSchoolData,
   createDefaultAfternoonPeriods,
@@ -60,6 +61,7 @@ const STORAGE_KEY = 'horario_escolar_react_v3';
 const BACKUP_STORAGE_KEY = 'horario_escolar_react_v3_backup';
 const EM3_TUE_MIG_KEY = 'horario_escolar_mig_em3_tue_v1';
 const MIG_9ANO_RED_KEY = 'horario_escolar_mig_9ano_red_v1';
+const MIG_EM3_GEO_9ANO_EM_KEY = 'horario_escolar_mig_em3_geo_9ano_em_v1';
 const THEME_KEY = 'horario_escolar_theme';
 
 function formatSaveTime(date = new Date()): string {
@@ -219,6 +221,7 @@ function loadInitialData(): TimetableData {
       try {
         localStorage.setItem(EM3_TUE_MIG_KEY, '1');
         localStorage.setItem(MIG_9ANO_RED_KEY, '1');
+        localStorage.setItem(MIG_EM3_GEO_9ANO_EM_KEY, '1');
       } catch {
         // ignore
       }
@@ -267,11 +270,37 @@ function loadInitialData(): TimetableData {
     } catch {
       // Never discard user data if optional migration fails
     }
+    try {
+      if (localStorage.getItem(MIG_EM3_GEO_9ANO_EM_KEY) !== '1') {
+        // 9º Ano segue o intervalo do Ensino Médio e a tarde da 3ª Série passa a ser de Geografia.
+        // Não altera turmas, professores nem disponibilidades já registradas.
+        const migrated = normalizeData(
+          apply9AnoSharesEmBreakRule(applyEm3TuesdayAfternoonRule(normalized)),
+        );
+        const val = validateInputs(migrated);
+        if (val.errors.length === 0) {
+          const gen = generateTimetable(migrated, {
+            keepLocked: true,
+            untilZeroUnplaced: true,
+            untilZeroGaps: true,
+            maxTimeMs: 4000,
+            seed: 2026,
+          });
+          normalized = { ...migrated, schedule: gen.schedule, unplaced: gen.unplaced };
+        } else {
+          normalized = migrated;
+        }
+        localStorage.setItem(MIG_EM3_GEO_9ANO_EM_KEY, '1');
+      }
+    } catch {
+      // Never discard user data if optional migration fails
+    }
     return normalized;
   }
   try {
     localStorage.setItem(EM3_TUE_MIG_KEY, '1');
     localStorage.setItem(MIG_9ANO_RED_KEY, '1');
+    localStorage.setItem(MIG_EM3_GEO_9ANO_EM_KEY, '1');
   } catch {
     // ignore
   }

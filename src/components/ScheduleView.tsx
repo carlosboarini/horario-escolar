@@ -18,11 +18,12 @@ import {
   checkManualSwap,
   getClassAfternoonPeriodsArray,
   getClassDailyPeriodsArray,
+  getClassTimingSegment,
   getPeriodLabel,
   getSegmentSchedule,
   getTeacherAvailability,
   getTeacherPeriodTimeLines,
-  getTeacherSegments,
+  getTeacherTimingSegments,
   getTotalPeriods,
   isClassSlotActive,
 } from '../engine/solver';
@@ -181,7 +182,7 @@ export function ScheduleView({
       return;
     }
     const cls = data.classes.find((c) => c.id === classId);
-    const pLbl = getPeriodLabel(data.school, p, cls?.segment).label;
+    const pLbl = getPeriodLabel(data.school, p, cls ? getClassTimingSegment(cls) : undefined).label;
     const chk = checkManualSwap(data, data.schedule, classId, selectedSlot.day, selectedSlot.period, d, p);
     if (!chk.valid) {
       setHoverInfo({ tone: 'error', text: `Conflito: ${chk.hardReasons.join(' • ')}` });
@@ -195,11 +196,11 @@ export function ScheduleView({
     }
   };
 
-  const fundClasses = data.classes.filter((c) => c.segment === 'Fundamental II');
-  const emClasses = data.classes.filter((c) => c.segment !== 'Fundamental II');
+  const fundClasses = data.classes.filter((c) => getClassTimingSegment(c) === 'Fundamental II');
+  const emClasses = data.classes.filter((c) => getClassTimingSegment(c) !== 'Fundamental II');
 
   const renderInteractiveClassRow = (cls: TimetableData['classes'][number], p: number, grid: (ScheduleCell | null)[][]) => {
-    const pInfo = getPeriodLabel(data.school, p, cls.segment);
+    const pInfo = getPeriodLabel(data.school, p, getClassTimingSegment(cls));
 
     return (
       <tr>
@@ -802,7 +803,7 @@ export function ScheduleView({
           const aftPeriods = getClassAfternoonPeriodsArray(selectedClass, data.school.days.length, afternoonMax);
           const maxMorningRow = Math.max(...dayPeriods, 0);
           const maxAftRow = Math.max(...aftPeriods, 0);
-          const segCfg = getSegmentSchedule(data.school, selectedClass.segment);
+          const segCfg = getSegmentSchedule(data.school, getClassTimingSegment(selectedClass));
           const grid = data.schedule[selectedClass.id] ?? [];
 
           return (
@@ -830,7 +831,7 @@ export function ScheduleView({
                       {segCfg.breakAfterPeriod > 0 && p === segCfg.breakAfterPeriod && (
                         <tr className="break-row">
                           <td colSpan={data.school.days.length + 1}>
-                            Intervalo ({selectedClass.segment}) • {segCfg.breakStart}–{segCfg.breakEnd} ({segCfg.breakDurationMinutes} min)
+                            Intervalo ({getClassTimingSegment(selectedClass)}) • {segCfg.breakStart}–{segCfg.breakEnd} ({segCfg.breakDurationMinutes} min)
                           </td>
                         </tr>
                       )}
@@ -1142,7 +1143,7 @@ function TeacherGridPanel({
   }, [afternoonMax, data.classes, data.schedule, morningMax, numDays, teacher.id, totalPeriods]);
 
   const teacherSegments = useMemo(
-    () => getTeacherSegments(data.classes, teacher.id),
+    () => getTeacherTimingSegments(data.classes, teacher.id),
     [data.classes, teacher.id],
   );
   const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
