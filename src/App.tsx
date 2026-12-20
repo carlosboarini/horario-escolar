@@ -23,6 +23,7 @@ import {
 import {
   checkManualSwap,
   cloneSchedule,
+  doSegmentPeriodTimesDiffer,
   evaluateSchedule,
   generateTimetable,
   getTotalPeriods,
@@ -161,7 +162,9 @@ function normalizeData(raw: TimetableData): TimetableData {
         const rawSeg = t.segmentAvailability[seg];
         if (rawSeg) {
           segmentAvailability[seg] = Array.from({ length: numDays }, (_, d) =>
-            Array.from({ length: totalPeriods }, (_, p) => rawSeg[d]?.[p] ?? avail[d][p]),
+            Array.from({ length: totalPeriods }, (_, p) =>
+              doSegmentPeriodTimesDiffer(school, p) ? (rawSeg[d]?.[p] ?? avail[d][p]) : avail[d][p],
+            ),
           );
         }
       }

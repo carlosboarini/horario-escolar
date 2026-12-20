@@ -4,6 +4,7 @@ import {
   doSegmentPeriodTimesDiffer,
   getPeriodLabel,
   getSegmentSchedule,
+  getTeacherActiveSlotMask,
   getTeacherAvailability,
   getTeacherSegments,
   getTotalPeriods,
@@ -86,11 +87,17 @@ export function TeachersView({
     p: number,
     status: AvailabilityStatus,
     segment?: SegmentType,
+    syncBase = false,
   ) => {
     onUpdateTeacher(teacher.id, (t) => {
       if (segment) {
         const segAvail = ensureSegmentAvailability(t);
         segAvail[segment][d][p] = status;
+        if (syncBase) {
+          const copy = cloneMatrix(t.availability);
+          copy[d][p] = status;
+          return { ...t, availability: copy, segmentAvailability: segAvail };
+        }
         return { ...t, segmentAvailability: segAvail };
       }
       const copy = cloneMatrix(t.availability);
@@ -117,8 +124,15 @@ export function TeachersView({
       copy[d] = copy[d].map(() => target);
       if (t.segmentAvailability) {
         const segAvail = ensureSegmentAvailability(t);
-        for (const seg of checkSegs) {
-          segAvail[seg][d] = segAvail[seg][d].map(() => target);
+        for (let p = 0; p < totalPeriods; p++) {
+          if (!doSegmentPeriodTimesDiffer(data.school, p)) {
+            segAvail['Fundamental II'][d][p] = target;
+            segAvail['Ensino Médio'][d][p] = target;
+          } else {
+            for (const seg of checkSegs) {
+              segAvail[seg][d][p] = target;
+            }
+          }
         }
         return { ...t, availability: copy, segmentAvailability: segAvail };
       }
@@ -126,9 +140,16 @@ export function TeachersView({
     });
   };
 
-  const togglePeriod = (teacher: Teacher, p: number, segment?: SegmentType) => {
+  const togglePeriod = (
+    teacher: Teacher,
+    p: number,
+    segment?: SegmentType,
+    readSegment?: SegmentType,
+    syncBase = false,
+  ) => {
+    const effectiveSeg = readSegment ?? segment;
     const anyAvail = data.school.days.some(
-      (_, d) => getTeacherAvailability(teacher, d, p, segment) !== 'unavailable',
+      (_, d) => getTeacherAvailability(teacher, d, p, effectiveSeg) !== 'unavailable',
     );
     const target: AvailabilityStatus = anyAvail ? 'unavailable' : 'available';
     onUpdateTeacher(teacher.id, (t) => {
@@ -136,6 +157,13 @@ export function TeachersView({
         const segAvail = ensureSegmentAvailability(t);
         for (let d = 0; d < data.school.days.length; d++) {
           segAvail[segment][d][p] = target;
+        }
+        if (syncBase) {
+          const copy = cloneMatrix(t.availability);
+          for (let d = 0; d < data.school.days.length; d++) {
+            copy[d][p] = target;
+          }
+          return { ...t, availability: copy, segmentAvailability: segAvail };
         }
         return { ...t, segmentAvailability: segAvail };
       }
@@ -271,6 +299,123 @@ export function TeachersView({
               }
             }
 
+            const { hasAssignments, mask: activeMask } = getTeacherActiveSlotMask(
+              data.classes,
+              selected.id,
+              data.school.days.length,
+              morningMax,
+              afternoonMax,
+            );
+            const syncBase = teacherSegments.length === 1;
+
+            type PeriodRow = {
+              key: string;
+              p: number;
+              label: string;
+              start: string;
+              end: string;
+              segment?: SegmentType;
+              readSegment?: SegmentType;
+              tag?: string;
+            };
+
+            const periodGroups: PeriodRow[][] = Array.from({ length: totalPeriods }, (_, p) => {
+              const isMorning = p < morningMax;
+              const differs = isMorning && doSegmentPeriodTimesDiffer(data.school, p);
+              const rows: PeriodRow[] = [];
+
+              if (isMorning && showFund && showEM && differs) {
+                const emP = getPeriodLabel(data.school, p, 'Ensino Médio');
+                const fundP = getPeriodLabel(data.school, p, 'Fundamental II');
+                rows.push(
+                  {
+                    key: `${p}_em`,
+                    p,
+                    label: emP.label,
+                    start: emP.start,
+                    end: emP.end,
+                    segment: 'Ensino Médio',
+                    readSegment: 'Ensino Médio',
+                    tag: 'EM',
+                  },
+                  {
+                    key: `${p}_fund`,
+                    p,
+                    label: fundP.label,
+                    start: fundP.start,
+                    end: fundP.end,
+                    segment: 'Fundamental II',
+                    readSegment: 'Fundamental II',
+                    tag: 'Fund. II',
+                  },
+                );
+                rows.sort((a, b) => a.start.localeCompare(b.start));
+              } else if (teacherSegments.length === 1) {
+                const seg = teacherSegments[0];
+                const pInfo = getPeriodLabel(data.school, p, seg);
+                rows.push({
+                  key: `${p}_${seg}`,
+                  p,
+                  label: pInfo.label,
+                  start: pInfo.start,
+                  end: pInfo.end,
+                  segment: differs ? seg : undefined,
+                  readSegment: seg,
+                });
+              } else {
+                const pInfo = getPeriodLabel(data.school, p);
+                rows.push({
+                  key: String(p),
+                  p,
+                  label: pInfo.label,
+                  start: pInfo.start,
+                  end: pInfo.end,
+                });
+              }
+
+              return rows;
+            });
+
+            const isCellActive = (d: number, p: number, readSegment?: SegmentType): boolean => {
+              if (!hasAssignments) return true;
+              const bits = activeMask[d]?.[p] ?? 0;
+              if (readSegment === 'Fundamental II') return (bits & 1) !== 0;
+              if (readSegment === 'Ensino Médio') return (bits & 2) !== 0;
+              return bits !== 0;
+            };
+
+            let markedCells = 0;
+            const inactiveMarkedLabels: string[] = [];
+            const overlapDays: string[] = [];
+            const overlapLabels: string[] = [];
+            let hasAnyInactiveCell = false;
+
+            for (let d = 0; d < data.school.days.length; d++) {
+              const dayShort = data.school.days[d].slice(0, 3);
+              for (const rows of periodGroups) {
+                let activeMarkedInGroup = 0;
+                for (const row of rows) {
+                  const st = getTeacherAvailability(selected, d, row.p, row.readSegment);
+                  const active = isCellActive(d, row.p, row.readSegment);
+                  if (!active) hasAnyInactiveCell = true;
+                  if (st !== 'unavailable') {
+                    markedCells++;
+                    if (!active) {
+                      inactiveMarkedLabels.push(
+                        `${dayShort} ${row.label}${row.tag ? ` (${row.tag})` : ''}`,
+                      );
+                    } else {
+                      activeMarkedInGroup++;
+                    }
+                  }
+                }
+                if (rows.length === 2 && activeMarkedInGroup === 2) {
+                  if (!overlapDays.includes(dayShort)) overlapDays.push(dayShort);
+                  if (!overlapLabels.includes(rows[0].label)) overlapLabels.push(rows[0].label);
+                }
+              }
+            }
+
             return (
               <>
                 <div
@@ -393,6 +538,11 @@ export function TeachersView({
                     <span className="pill pill-success">Disponível — pode dar aula</span>
                     <span className="pill pill-danger">Indisponível — bloqueado</span>
                     <span className="pill pill-warning">Evitar — só se necessário</span>
+                    {hasAnyInactiveCell && (
+                      <span className="pill pill-neutral">
+                        Sem turma — fora do turno das turmas atribuídas (não conta)
+                      </span>
+                    )}
                   </div>
 
                   <div className="table-scroll">
@@ -421,60 +571,8 @@ export function TeachersView({
                         </tr>
                       </thead>
                       <tbody>
-                        {Array.from({ length: totalPeriods }, (_, p) => {
+                        {periodGroups.map((rows, p) => {
                           const isMorning = p < morningMax;
-                          const differs = isMorning && doSegmentPeriodTimesDiffer(data.school, p);
-
-                          const rows: {
-                            key: string;
-                            label: string;
-                            start: string;
-                            end: string;
-                            segment?: SegmentType;
-                            tag?: string;
-                          }[] = [];
-
-                          if (isMorning && showFund && showEM && differs) {
-                            const emP = getPeriodLabel(data.school, p, 'Ensino Médio');
-                            const fundP = getPeriodLabel(data.school, p, 'Fundamental II');
-                            rows.push(
-                              {
-                                key: `${p}_em`,
-                                label: emP.label,
-                                start: emP.start,
-                                end: emP.end,
-                                segment: 'Ensino Médio',
-                                tag: 'EM',
-                              },
-                              {
-                                key: `${p}_fund`,
-                                label: fundP.label,
-                                start: fundP.start,
-                                end: fundP.end,
-                                segment: 'Fundamental II',
-                                tag: 'Fund. II',
-                              },
-                            );
-                            rows.sort((a, b) => a.start.localeCompare(b.start));
-                          } else if (isMorning && teacherSegments.length === 1) {
-                            const seg = teacherSegments[0];
-                            const pInfo = getPeriodLabel(data.school, p, seg);
-                            rows.push({
-                              key: `${p}_${seg}`,
-                              label: pInfo.label,
-                              start: pInfo.start,
-                              end: pInfo.end,
-                              segment: differs ? seg : undefined,
-                            });
-                          } else {
-                            const pInfo = getPeriodLabel(data.school, p);
-                            rows.push({
-                              key: String(p),
-                              label: pInfo.label,
-                              start: pInfo.start,
-                              end: pInfo.end,
-                            });
-                          }
 
                           const showFundBreakHere =
                             isMorning && showFund && fundCfg.breakAfterPeriod > 0 && p === fundCfg.breakAfterPeriod;
@@ -513,7 +611,7 @@ export function TeachersView({
                                     colSpan={data.school.days.length + 1}
                                     style={{ background: 'var(--brand-soft)', color: 'var(--brand)' }}
                                   >
-                                    Período da Tarde (3ª Série EM — Terça: Filosofia e Sociologia)
+                                    Período da Tarde (3ª Série EM — Terça: Geografia)
                                   </td>
                                 </tr>
                               )}
@@ -534,7 +632,9 @@ export function TeachersView({
                                         gap: 2,
                                       }}
                                       title="Alternar este tempo em todos os dias"
-                                      onClick={() => togglePeriod(selected, p, row.segment)}
+                                      onClick={() =>
+                                        togglePeriod(selected, p, row.segment, row.readSegment, syncBase)
+                                      }
                                     >
                                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                                         <span>{row.label}</span>
@@ -555,7 +655,8 @@ export function TeachersView({
                                     </button>
                                   </td>
                                   {data.school.days.map((_, d) => {
-                                    const st = getTeacherAvailability(selected, d, p, row.segment);
+                                    const st = getTeacherAvailability(selected, d, p, row.readSegment);
+                                    const active = isCellActive(d, p, row.readSegment);
                                     const label =
                                       st === 'available'
                                         ? 'Disponível'
@@ -570,17 +671,25 @@ export function TeachersView({
                                       >
                                         <button
                                           type="button"
-                                          className={`avail-btn st-${st}`}
+                                          className={`avail-btn st-${st}${!active ? ' is-inactive-slot' : ''}`}
+                                          title={
+                                            !active
+                                              ? 'Nenhuma turma atribuída a este professor tem aula neste horário — não entra na contagem de horários utilizáveis.'
+                                              : undefined
+                                          }
                                           onMouseDown={() => {
                                             const nxt = nextStatus(st);
                                             setPaintMode(nxt);
-                                            setCellStatus(selected, d, p, nxt, row.segment);
+                                            setCellStatus(selected, d, p, nxt, row.segment, syncBase);
                                           }}
                                           onMouseEnter={() => {
-                                            if (paintMode) setCellStatus(selected, d, p, paintMode, row.segment);
+                                            if (paintMode) {
+                                              setCellStatus(selected, d, p, paintMode, row.segment, syncBase);
+                                            }
                                           }}
                                         >
-                                          {label}
+                                          <span>{label}</span>
+                                          {!active && <span className="avail-sub">sem turma</span>}
                                         </button>
                                       </td>
                                     );
@@ -597,8 +706,14 @@ export function TeachersView({
                   <div className="guidance-bar" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 5 }}>
                     <div className="toolbar-row">
                       <span>
-                        Carga atribuída: <strong className="tabular">{load} aulas/sem</strong> •
-                        Horários disponíveis: <strong className="tabular">{avail}</strong>
+                        Carga atribuída: <strong className="tabular">{load} aulas/sem</strong> •{' '}
+                        Horários utilizáveis: <strong className="tabular">{avail}</strong>
+                        {markedCells !== avail && (
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            {' '}
+                            ({markedCells} marcados na grade)
+                          </span>
+                        )}
                       </span>
                       <span
                         style={{
@@ -611,6 +726,24 @@ export function TeachersView({
                           : `Folga de ${avail - load} horário(s)`}
                       </span>
                     </div>
+                    {inactiveMarkedLabels.length > 0 && (
+                      <div
+                        style={{ fontSize: 12, color: 'var(--warning)' }}
+                        title={inactiveMarkedLabels.join(', ')}
+                      >
+                        {inactiveMarkedLabels.length} horário(s) marcado(s) fora do turno das turmas atribuídas (não entram na contagem):{' '}
+                        {inactiveMarkedLabels.slice(0, 6).join(', ')}
+                        {inactiveMarkedLabels.length > 6
+                          ? ` e mais ${inactiveMarkedLabels.length - 6}`
+                          : ''}
+                        .
+                      </div>
+                    )}
+                    {overlapDays.length > 0 && (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        {overlapLabels.join(', ')} marcada em EM e Fund. II em {overlapDays.join(', ')}: conta como 1 horário utilizável por dia porque os horários se sobrepõem.
+                      </div>
+                    )}
                     <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                       {assignments.length > 0
                         ? `Turmas atribuídas: ${assignments.join(' • ')}`

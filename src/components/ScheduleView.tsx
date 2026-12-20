@@ -23,6 +23,7 @@ import {
   getSegmentSchedule,
   getTeacherAvailability,
   getTeacherPeriodTimeLines,
+  getTeacherSegments,
   getTeacherTimingSegments,
   getTotalPeriods,
   isClassSlotActive,
@@ -1146,6 +1147,10 @@ function TeacherGridPanel({
     () => getTeacherTimingSegments(data.classes, teacher.id),
     [data.classes, teacher.id],
   );
+  const teacherAvailSegments = useMemo(
+    () => getTeacherSegments(data.classes, teacher.id),
+    [data.classes, teacher.id],
+  );
   const showFund = teacherSegments.length === 0 || teacherSegments.includes('Fundamental II');
   const showEM = teacherSegments.length === 0 || teacherSegments.includes('Ensino Médio');
   const fundBreak = getSegmentSchedule(data.school, 'Fundamental II');
@@ -1211,7 +1216,9 @@ function TeacherGridPanel({
           }
 
           const checkSegs: SegmentType[] =
-            teacherSegments.length > 0 ? teacherSegments : ['Fundamental II', 'Ensino Médio'];
+            teacherAvailSegments.length > 0
+              ? teacherAvailSegments
+              : ['Fundamental II', 'Ensino Médio'];
           const segStatuses = checkSegs.map((seg) => ({
             seg,
             st: getTeacherAvailability(teacher, d, p, seg),

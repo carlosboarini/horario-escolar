@@ -948,9 +948,15 @@ select:focus-visible {
 /* Availability Matrix */
 .avail-btn {
   width: 100%;
-  padding: 9px 6px;
+  min-height: 36px;
+  padding: 7px 6px;
   border-radius: 7px;
   border: 1px solid transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -975,6 +981,18 @@ select:focus-visible {
 .avail-btn.st-prefer_not {
   background: var(--warning-soft);
   color: var(--warning);
+}
+
+.avail-btn.is-inactive-slot {
+  border: 1px dashed var(--border-strong);
+  opacity: 0.58;
+}
+
+.avail-sub {
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.85;
+  line-height: 1.1;
 }
 
 /* Dropdown & Modal & Toast */

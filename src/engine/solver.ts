@@ -125,6 +125,34 @@ export function getTeacherSegments(classes: SchoolClass[], teacherId: string): S
   return segs;
 }
 
+export function getTeacherActiveSlotMask(
+  classes: SchoolClass[],
+  teacherId: string,
+  numDays: number,
+  morningMax: number,
+  afternoonMax: number,
+): { hasAssignments: boolean; mask: Uint8Array[] } {
+  const totalPeriods = morningMax + afternoonMax;
+  const mask = Array.from({ length: numDays }, () => new Uint8Array(totalPeriods));
+  let hasAssignments = false;
+  for (const cls of classes) {
+    const teachesClass = cls.curriculum.some(
+      (item) => item.teacherId === teacherId && (Number(item.weeklyLessons) || 0) > 0,
+    );
+    if (!teachesClass) continue;
+    hasAssignments = true;
+    const segBit = cls.segment === 'Fundamental II' ? 1 : 2;
+    for (let d = 0; d < numDays; d++) {
+      for (let p = 0; p < totalPeriods; p++) {
+        if (isClassSlotActive(cls, d, p, morningMax, afternoonMax)) {
+          mask[d][p] |= segBit;
+        }
+      }
+    }
+  }
+  return { hasAssignments, mask };
+}
+
 export function doSegmentPeriodTimesDiffer(school: SchoolConfig, periodIdx: number): boolean {
   if (periodIdx >= school.maxPeriods) return false;
   const fundP = getPeriodLabel(school, periodIdx, 'Fundamental II');
